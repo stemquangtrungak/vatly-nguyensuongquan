@@ -24,8 +24,4 @@ Free, open-source high school Physics 12 self-study web app and diagnostic repor
 
 ## Contributing
 
-Teachers, developers, and students are welcome to contribute:
-
-1. Fork the repository and create a branch (`git checkout -b feat/improvement`).
-2. Submit a Pull Request for UI fixes, accessibility improvements, documentation, or reusable templates.
-3. Open an Issue to report bugs or propose curriculum-aligned enhancements.
+See `CONTRIBUTING.md` for how to report issues, fork the repository, and submit Pull Requests.
