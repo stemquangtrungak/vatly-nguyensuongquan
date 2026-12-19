@@ -16,12 +16,11 @@ Free, open-source high school Physics 12 self-study web app and diagnostic repor
 1. Fork or download this repository.
 2. Open `index.html` directly in a browser for local preview, or deploy the folder to any static host (Netlify, Cloudflare Pages, GitHub Pages, Firebase Hosting).
 3. If using Firebase Realtime Database or Gemini AI features, replace the placeholder config/API settings with your own project credentials and rules.
+## Scope & Copyright Notice
 
-## Scope & Data Notice
-
-- The application code in this repository is open source under the MIT License.
-- Student names, class rosters, Firebase database URLs, and API keys must remain separate from public commits.
-
+- **Source Code:** Licensed under the MIT License (`LICENSE`).
+- **Educational Content:** Practice items and diagnostic templates are authored for GDPT 2018 study workflows and are not covered as verbatim textbook excerpts under the MIT License. Any third-party curriculum references or attributions should be noted separately.
+- **Privacy:** Student names, class rosters, Firebase database URLs, and API keys are kept out of public commits.
 ## Contributing
 
 See `CONTRIBUTING.md` for how to report issues, fork the repository, and submit Pull Requests.
