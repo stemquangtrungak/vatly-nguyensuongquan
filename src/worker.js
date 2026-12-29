@@ -1,6 +1,10 @@
 /**
- * VẬT LÝ 12 MASTER — SERVERLESS PROCTOR & GRADER (CẤP ĐỘ 2)
- * Chạy trên Cloudflare Workers | Chống lộ đáp án, chống sửa đồng hồ & giả mạo điểm 100%
+ * VẬT LÝ 12 MASTER — SERVERLESS PROCTOR & GRADER (CẤP ĐỘ 2 • ULTRA-CACHE 24H)
+ * Chạy trên Cloudflare Workers:
+ *  - Cloudflare Edge Cache + Isolate RAM Cache 24h (giảm >95% băng thông Firebase)
+ *  - Gộp luồng chống tải trùng (Request Coalescing) & kiểm tra phiên bản 20 byte
+ *  - Tách ảnh Base64 thành endpoint ảnh nhị phân /api/q-image/:id (cache trình duyệt 7 ngày)
+ *  - Chống lộ đáp án, chống sửa đồng hồ & giả mạo điểm 100%
  */
 
 const TF_SCORE_TABLE = { 0: 0, 1: 0.1, 2: 0.25, 3: 0.5, 4: 1.0 };
@@ -12,16 +16,40 @@ const DIFF_WEIGHTS = {
   olympiad: { "Biết": 0.00, "Hiểu": 0.15, "Vận dụng": 0.35, "Vận dụng cao": 0.50 }
 };
 
-// Bộ nhớ đệm ngắn trong Worker Isolate giúp phản hồi nhanh và giảm tải Firebase
+// Ngưỡng bộ nhớ đệm (Cache TTL)
+const BANK_TTL_SEC = 86400;                  // 24 giờ cho Kho câu hỏi
+const BANK_TTL_MS = BANK_TTL_SEC * 1000;
+const VERSION_CHECK_MS = 5 * 60 * 1000;      // 5 phút kiểm tra 20-byte version 1 lần
+const ASSIGNMENTS_TTL_MS = 60 * 1000;        // 60 giây cho danh sách Đề giao
+const SETTINGS_TTL_MS = 30 * 1000;           // 30 giây cho công tắc khóa Luyện tập
+
+// Khóa nội bộ lưu trên Cloudflare Edge Cache (không thể truy cập từ bên ngoài)
+const EDGE_BANK_CACHE_URL = "https://vl12-internal-cache.local/v2/bank-bundle.json";
+const EDGE_PUBLIC_CACHE_URL = "https://vl12-internal-cache.local/v2/bank-public.json";
+
+// Bộ nhớ đệm trong Worker Isolate
 let botAuthCache = { idToken: "", expiresAt: 0 };
-let bankCache = { items: null, loadedAt: 0 };
+let bankCache = {
+  items: null,          // Mảng câu hỏi (đã thay Base64 thành /api/q-image/:id)
+  images: {},           // Map: questionId -> chuỗi data:image/... gốc
+  version: "",          // Giá trị __meta_bank_version
+  loadedAt: 0,
+  lastVerCheckAt: 0,
+  source: "none"        // "firebase" | "edge-cache"
+};
+let inFlightBankPromise = null;
+let assignmentsCache = { map: null, loadedAt: 0 };
+let settingsCache = { data: null, loadedAt: 0 };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204 });
+    }
     const url = new URL(request.url);
     if (url.pathname.startsWith("/api/")) {
       try {
-        return await handleApi(request, env, url);
+        return await handleApi(request, env, ctx, url);
       } catch (err) {
         return jsonRes({ ok: false, error: err?.message || "Lỗi máy chủ nội bộ" }, 500);
       }
@@ -30,12 +58,13 @@ export default {
   }
 };
 
-function jsonRes(data, status = 200) {
+function jsonRes(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store"
+      "Cache-Control": "no-store",
+      ...extraHeaders
     }
   });
 }
@@ -89,20 +118,171 @@ async function fbFetch(env, path, method = "GET", body = null) {
   return res.json();
 }
 
-async function getFullBank(env, forceRefresh = false) {
-  if (!forceRefresh && bankCache.items && Date.now() - bankCache.loadedAt < 30000) {
-    return bankCache.items;
+/* =========================================================================
+   2. ĐỘNG CƠ CACHE 24H ĐA TẦNG (RAM + CLOUDFLARE EDGE CACHE + VERSION 20B)
+========================================================================= */
+function getEdgeCache() {
+  return (typeof caches !== "undefined" && caches.default) ? caches.default : null;
+}
+
+async function readBankFromEdgeCache() {
+  const cache = getEdgeCache();
+  if (!cache) return null;
+  try {
+    const hit = await cache.match(new Request(EDGE_BANK_CACHE_URL));
+    if (!hit) return null;
+    const bundle = await hit.json();
+    if (bundle && Array.isArray(bundle.items) && bundle.items.length > 0) {
+      return bundle;
+    }
+  } catch {}
+  return null;
+}
+
+function writeBankToEdgeCache(bundle, ctx) {
+  const cache = getEdgeCache();
+  if (!cache) return;
+  try {
+    const resp = new Response(JSON.stringify(bundle), {
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": `public, max-age=${BANK_TTL_SEC}`
+      }
+    });
+    const p = cache.put(new Request(EDGE_BANK_CACHE_URL), resp).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(p);
+  } catch {}
+}
+
+async function purgeAllEdgeCaches() {
+  const cache = getEdgeCache();
+  if (!cache) return;
+  try {
+    await Promise.all([
+      cache.delete(new Request(EDGE_BANK_CACHE_URL)).catch(() => {}),
+      cache.delete(new Request(EDGE_PUBLIC_CACHE_URL)).catch(() => {})
+    ]);
+  } catch {}
+}
+
+async function checkRemoteBankVersion(env) {
+  try {
+    const v = await fbFetch(env, "question_bank/__meta_bank_version.json");
+    return typeof v === "string" ? v : "";
+  } catch {
+    return "";
   }
-  const raw = await fbFetch(env, "question_bank.json");
-  const arr = raw && typeof raw === "object"
-    ? (Array.isArray(raw) ? raw : Object.values(raw)).filter(q => q && typeof q === "object" && q.stem && q.type)
-    : [];
-  bankCache = { items: arr, loadedAt: Date.now() };
-  return arr;
+}
+
+async function getBankBundle(env, ctx, forceRefresh = false) {
+  const now = Date.now();
+
+  // Tầng 1: Kiểm tra RAM Cache trong Worker Isolate (tốn 0 byte Firebase)
+  if (!forceRefresh && bankCache.items && (now - bankCache.loadedAt < BANK_TTL_MS)) {
+    // Mỗi 5 phút kiểm tra 20-byte version để tự động cập nhật nếu GV vừa sửa CMS
+    if (now - bankCache.lastVerCheckAt >= VERSION_CHECK_MS) {
+      bankCache.lastVerCheckAt = now;
+      const remoteVer = await checkRemoteBankVersion(env);
+      if (!remoteVer || remoteVer === bankCache.version) {
+        return { ...bankCache, hit: "ram" };
+      }
+      // Phiên bản kho đã đổi -> rơi xuống dưới để tải bản mới
+    } else {
+      return { ...bankCache, hit: "ram" };
+    }
+  }
+
+  // Tầng 2: Nếu RAM vừa khởi động nguội (cold start), đọc từ Cloudflare Edge Cache 24h (tốn 0 byte Firebase)
+  if (!forceRefresh) {
+    const edgeBundle = await readBankFromEdgeCache();
+    if (edgeBundle && (now - Number(edgeBundle.loadedAt || 0) < BANK_TTL_MS)) {
+      bankCache = {
+        items: edgeBundle.items,
+        images: edgeBundle.images || {},
+        version: edgeBundle.version || "",
+        loadedAt: Number(edgeBundle.loadedAt || now),
+        lastVerCheckAt: now,
+        source: "edge-cache"
+      };
+      return { ...bankCache, hit: "edge" };
+    }
+  }
+
+  // Tầng 3: Tải từ Firebase (gộp luồng để 50 HS bấm cùng lúc chỉ tạo 1 request duy nhất)
+  if (inFlightBankPromise) {
+    return inFlightBankPromise;
+  }
+
+  inFlightBankPromise = (async () => {
+    const raw = await fbFetch(env, "question_bank.json");
+    const remoteVer = (raw && typeof raw.__meta_bank_version === "string") ? raw.__meta_bank_version : "";
+    const rawList = raw && typeof raw === "object"
+      ? (Array.isArray(raw) ? raw : Object.values(raw)).filter(q => q && typeof q === "object" && q.stem && q.type)
+      : [];
+
+    // Tách toàn bộ ảnh Base64 sang map riêng, thay bằng URL nhẹ /api/q-image/:id
+    const images = {};
+    const items = rawList.map(q => {
+      if (q.image && typeof q.image === "string" && q.image.startsWith("data:image/")) {
+        images[q.id] = q.image;
+        return { ...q, image: `/api/q-image/${encodeURIComponent(q.id)}` };
+      }
+      return q;
+    });
+
+    const loadedAt = Date.now();
+    const bundle = { items, images, version: remoteVer, loadedAt };
+    bankCache = { ...bundle, lastVerCheckAt: loadedAt, source: "firebase" };
+    writeBankToEdgeCache(bundle, ctx);
+    return { ...bankCache, hit: "firebase" };
+  })();
+
+  try {
+    return await inFlightBankPromise;
+  } finally {
+    inFlightBankPromise = null;
+  }
+}
+
+async function getAssignmentsMap(env, forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && assignmentsCache.map && (now - assignmentsCache.loadedAt < ASSIGNMENTS_TTL_MS)) {
+    return assignmentsCache.map;
+  }
+  const raw = await fbFetch(env, "assignments.json").catch(() => null);
+  const map = (raw && typeof raw === "object") ? raw : {};
+  assignmentsCache = { map, loadedAt: now };
+  return map;
+}
+
+async function getAppSettings(env, forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && settingsCache.data && (now - settingsCache.loadedAt < SETTINGS_TTL_MS)) {
+    return settingsCache.data;
+  }
+  const raw = await fbFetch(env, "app_settings.json").catch(() => null);
+  const data = (raw && typeof raw === "object") ? raw : {};
+  settingsCache = { data, loadedAt: now };
+  return data;
+}
+
+async function getLockedQuestionIds(env) {
+  const locked = new Set();
+  const map = await getAssignmentsMap(env);
+  const now = Date.now();
+  Object.values(map).forEach(asg => {
+    if (!asg || !asg.hideAnswersUntilClose || asg.manualUnlockReview) return;
+    const openMs = asg.openAt ? Date.parse(asg.openAt) : null;
+    const closeMs = asg.closeAt ? Date.parse(asg.closeAt) : null;
+    if (openMs && !Number.isNaN(openMs) && now < openMs) return;
+    if (closeMs && !Number.isNaN(closeMs) && now > closeMs) return;
+    (asg.questionIds || []).forEach(id => locked.add(id));
+  });
+  return locked;
 }
 
 /* =========================================================================
-   2. TIỆN ÍCH CẮT SẠCH ĐÁP ÁN, LỌC CÂU & TRỘN ĐỀ PHÍA MÁY CHỦ
+   3. TIỆN ÍCH CẮT SẠCH ĐÁP ÁN, LỌC CÂU & TRỘN ĐỀ PHÍA MÁY CHỦ
 ========================================================================= */
 function isMissingImage(q) {
   return Boolean(q && typeof q.stem === "string" && q.stem.includes(MISSING_IMG_TAG) && !(q.image && q.image.trim()));
@@ -199,22 +379,6 @@ function getExpectedSec(q) {
   return lv === "Biết" ? 45 : lv === "Vận dụng cao" ? 150 : lv === "Vận dụng" ? 120 : 75;
 }
 
-async function getLockedQuestionIds(env) {
-  const locked = new Set();
-  const raw = await fbFetch(env, "assignments.json").catch(() => null);
-  if (!raw || typeof raw !== "object") return locked;
-  const now = Date.now();
-  Object.values(raw).forEach(asg => {
-    if (!asg || !asg.hideAnswersUntilClose || asg.manualUnlockReview) return;
-    const openMs = asg.openAt ? Date.parse(asg.openAt) : null;
-    const closeMs = asg.closeAt ? Date.parse(asg.closeAt) : null;
-    if (openMs && !Number.isNaN(openMs) && now < openMs) return;
-    if (closeMs && !Number.isNaN(closeMs) && now > closeMs) return;
-    (asg.questionIds || []).forEach(id => locked.add(id));
-  });
-  return locked;
-}
-
 async function signIntegrity(secret, payloadStr) {
   const data = new TextEncoder().encode(`${secret || "VL12_SRV"}|${payloadStr}`);
   const buf = await crypto.subtle.digest("SHA-256", data);
@@ -222,39 +386,116 @@ async function signIntegrity(secret, payloadStr) {
 }
 
 /* =========================================================================
-   3. BỘ ĐỊNH TUYẾN API (/api/health, /bank-public, /check-practice, /start-exam, /submit-exam)
+   4. BỘ ĐỊNH TUYẾN API
 ========================================================================= */
-async function handleApi(request, env, url) {
+async function handleApi(request, env, ctx, url) {
   const path = url.pathname;
 
-  // 3.1 Kiểm tra sức khỏe máy chủ & kết nối Bot Firebase
+  // 4.1 Kiểm tra sức khỏe & trạng thái Cache 24h (mặc định KHÔNG tải lại Firebase; thêm ?refresh=1 để ép tải)
   if (path === "/api/health" && request.method === "GET") {
-    const bank = await getFullBank(env, true);
+    const force = url.searchParams.get("refresh") === "1";
+    const bundle = await getBankBundle(env, ctx, force);
     return jsonRes({
       ok: true,
-      mode: "Cloudflare Workers Serverless Level 2",
-      bankCount: bank.length,
+      mode: "Cloudflare Workers Serverless Level 2 (Cache 24h)",
+      bankCount: bundle.items.length,
+      offloadedImageCount: Object.keys(bundle.images || {}).length,
+      cacheSource: bundle.hit || bundle.source,
+      cacheAgeSec: Math.max(0, Math.round((Date.now() - (bundle.loadedAt || Date.now())) / 1000)),
+      cacheTtlSec: BANK_TTL_SEC,
+      bankVersion: bundle.version || "(chưa gắn version)",
       serverTime: new Date().toISOString()
     });
   }
 
-  // 3.2 Trả kho câu hỏi ĐÃ CẮT SẠCH ĐÁP ÁN cho học sinh
-  if (path === "/api/bank-public" && request.method === "GET") {
-    const [bank, lockedIds] = await Promise.all([getFullBank(env), getLockedQuestionIds(env)]);
-    const cleanList = bank
-      .filter(q => !lockedIds.has(q.id))
-      .map(stripAnswersForClient);
-    return jsonRes({ ok: true, hiddenLockedCount: bank.length - cleanList.length, questions: cleanList });
+  // 4.2 Làm mới Cache thủ công ngay sau khi GV vừa thêm/sửa câu hỏi trong Kho CMS
+  if (path === "/api/refresh-cache" && (request.method === "GET" || request.method === "POST")) {
+    assignmentsCache = { map: null, loadedAt: 0 };
+    settingsCache = { data: null, loadedAt: 0 };
+    await purgeAllEdgeCaches();
+    const bundle = await getBankBundle(env, ctx, true);
+    return jsonRes({
+      ok: true,
+      message: "Đã làm mới toàn bộ bộ nhớ đệm 24h thành công!",
+      bankCount: bundle.items.length,
+      offloadedImageCount: Object.keys(bundle.images || {}).length,
+      bankVersion: bundle.version || "",
+      refreshedAt: new Date().toISOString()
+    });
   }
 
-  // 3.3 Kiểm tra 1 câu ở chế độ Luyện tập tự do (tự chặn nếu đang khóa Luyện tập hoặc câu niêm phong)
+  // 4.3 Phục vụ từng ảnh câu hỏi dạng nhị phân (Cache trình duyệt & Edge 7 ngày, không gửi Base64 cồng kềnh)
+  if (path.startsWith("/api/q-image/") && request.method === "GET") {
+    let qId = "";
+    try {
+      qId = decodeURIComponent(path.slice("/api/q-image/".length));
+    } catch {
+      return new Response("Bad image ID", { status: 400 });
+    }
+    const edgeCache = getEdgeCache();
+    const cacheKey = new Request(url.toString());
+    if (edgeCache) {
+      const cachedImg = await edgeCache.match(cacheKey).catch(() => null);
+      if (cachedImg) return cachedImg;
+    }
+
+    const bundle = await getBankBundle(env, ctx, false);
+    const dataUrl = bundle.images ? bundle.images[qId] : "";
+    if (!dataUrl || typeof dataUrl !== "string") {
+      return new Response("Image not found", { status: 404 });
+    }
+    const m = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!m) {
+      return new Response("Invalid image data", { status: 422 });
+    }
+    const mime = m[1];
+    const binStr = atob(m[2]);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+
+    const imgResp = new Response(bytes, {
+      status: 200,
+      headers: {
+        "Content-Type": mime,
+        "Cache-Control": "public, max-age=604800, immutable"
+      }
+    });
+    if (edgeCache) {
+      const p = edgeCache.put(cacheKey, imgResp.clone()).catch(() => {});
+      if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(p);
+    }
+    return imgResp;
+  }
+
+  // 4.4 Kho câu hỏi công khai ĐÃ CẮT SẠCH ĐÁP ÁN & TÁCH ẢNH NHẸ (Cache trình duyệt 15 phút)
+  if (path === "/api/bank-public" && request.method === "GET") {
+    const [bundle, lockedIds] = await Promise.all([
+      getBankBundle(env, ctx, false),
+      getLockedQuestionIds(env)
+    ]);
+    const cleanList = bundle.items
+      .filter(q => !lockedIds.has(q.id))
+      .map(stripAnswersForClient);
+    return jsonRes(
+      {
+        ok: true,
+        cacheSource: bundle.hit || bundle.source,
+        hiddenLockedCount: bundle.items.length - cleanList.length,
+        questions: cleanList
+      },
+      200,
+      { "Cache-Control": "public, max-age=900, stale-while-revalidate=86400" }
+    );
+  }
+
+  // 4.5 Kiểm tra 1 câu ở chế độ Luyện tập tự do (tự chặn nếu đang khóa Luyện tập hoặc câu niêm phong)
   if (path === "/api/check-practice" && request.method === "POST") {
     const body = await request.json();
     const { questionId, answer } = body || {};
-    const [settings, lockedIds, bank] = await Promise.all([
-      fbFetch(env, "app_settings.json").catch(() => ({})),
+    const [settings, lockedIds, bundle] = await Promise.all([
+      getAppSettings(env),
       getLockedQuestionIds(env),
-      getFullBank(env)
+      getBankBundle(env, ctx, false)
     ]);
     if (settings && settings.lockPracticeTab) {
       return jsonRes({ ok: false, error: "Giáo viên đang khóa mục Luyện tập tự do trong giờ kiểm tra." }, 403);
@@ -262,7 +503,7 @@ async function handleApi(request, env, url) {
     if (lockedIds.has(questionId)) {
       return jsonRes({ ok: false, error: "Câu hỏi này đang nằm trong đề kiểm tra niêm phong đáp án." }, 403);
     }
-    const q = bank.find(x => x.id === questionId);
+    const q = bundle.items.find(x => x.id === questionId);
     if (!q) return jsonRes({ ok: false, error: "Không tìm thấy câu hỏi." }, 404);
     const graded = gradeQuestionServer(q, answer, null);
     return jsonRes({
@@ -277,7 +518,7 @@ async function handleApi(request, env, url) {
     });
   }
 
-  // 3.4 Bắt đầu phiên thi: trộn đề phía máy chủ, lưu bản đồ trộn bí mật vào /exam_sessions
+  // 4.6 Bắt đầu phiên thi: trộn đề phía máy chủ, lưu bản đồ trộn bí mật vào /exam_sessions
   if (path === "/api/start-exam" && request.method === "POST") {
     const body = await request.json();
     const { studentName, className, assignmentId, matrix } = body || {};
@@ -285,7 +526,8 @@ async function handleApi(request, env, url) {
       return jsonRes({ ok: false, error: "Thiếu họ tên hoặc lớp học sinh." }, 400);
     }
     const studentKey = normalizeStudentKey(className, studentName);
-    const bank = await getFullBank(env);
+    const bundle = await getBankBundle(env, ctx, false);
+    const bank = bundle.items;
 
     let selectedRaw = [];
     let scopeLabel = "Tổng hợp";
@@ -300,10 +542,10 @@ async function handleApi(request, env, url) {
     let proctor = { strictMode: false, autoSubmit: false, maxLeaves: 99, maxAwaySec: 9999 };
 
     if (assignmentId) {
-      const asg = await fbFetch(env, `assignments/${encodeURIComponent(assignmentId)}.json`);
+      const asgMap = await getAssignmentsMap(env);
+      const asg = asgMap[assignmentId] || await fbFetch(env, `assignments/${encodeURIComponent(assignmentId)}.json`);
       if (!asg) return jsonRes({ ok: false, error: "Không tìm thấy Đề GV giao." }, 404);
 
-      // Chặn học sinh khác mở phiếu bổ trợ cá nhân hóa
       const personalKeys = Array.isArray(asg.targetStudentKeys) ? asg.targetStudentKeys.filter(Boolean) : [];
       if ((personalKeys.length > 0 || asg.isPersonalRemediation) && !personalKeys.includes(studentKey)) {
         return jsonRes({ ok: false, error: "Đây là phiếu bổ trợ cá nhân hóa dành riêng cho học sinh khác." }, 403);
@@ -317,7 +559,6 @@ async function handleApi(request, env, url) {
         return jsonRes({ ok: false, error: "Đã hết hạn nộp bài theo đồng hồ máy chủ." }, 403);
       }
 
-      // Kiểm tra maxAttempts trực tiếp phía máy chủ
       if (Number(asg.maxAttempts || 0) > 0) {
         const stuSubs = await fbFetch(
           env,
@@ -380,7 +621,6 @@ async function handleApi(request, env, url) {
       return jsonRes({ ok: false, error: "Không đủ câu hỏi khả dụng để tạo đề." }, 400);
     }
 
-    // Trộn phương án & lưu bản đồ ánh xạ bí mật trên máy chủ
     const clientQuestions = [];
     const sessionItems = [];
     const letters = ["a", "b", "c", "d"];
@@ -446,18 +686,20 @@ async function handleApi(request, env, url) {
     });
   }
 
-  // 3.5 Nộp bài & Chấm điểm 100% trên máy chủ (Chống sửa điểm & sửa đồng hồ tuyệt đối)
+  // 4.7 Nộp bài & Chấm điểm 100% trên máy chủ (đọc kho từ Cache 24h, không tải lại Firebase)
   if (path === "/api/submit-exam" && request.method === "POST") {
     const body = await request.json();
     const { sessionId, answers = {}, questionTimes = {}, integrity = {} } = body || {};
     if (!sessionId) return jsonRes({ ok: false, error: "Thiếu mã phiên thi sessionId." }, 400);
 
-    const session = await fbFetch(env, `exam_sessions/${encodeURIComponent(sessionId)}.json`);
+    const [session, bundle] = await Promise.all([
+      fbFetch(env, `exam_sessions/${encodeURIComponent(sessionId)}.json`),
+      getBankBundle(env, ctx, false)
+    ]);
     if (!session) return jsonRes({ ok: false, error: "Phiên thi không tồn tại hoặc đã hết hạn." }, 404);
     if (session.submitted) return jsonRes({ ok: false, error: "Phiên thi này đã được nộp trước đó." }, 409);
 
-    const bank = await getFullBank(env);
-    const bankMap = new Map(bank.map(q => [q.id, q]));
+    const bankMap = new Map(bundle.items.map(q => [q.id, q]));
 
     const serverElapsedSec = Math.max(1, Math.round((Date.now() - Number(session.serverStartAt || Date.now())) / 1000));
     const overTimeSec = Math.max(0, serverElapsedSec - (Number(session.totalSec || 1200) + 25));
@@ -517,7 +759,6 @@ async function handleApi(request, env, url) {
     maxRawScore = Number(maxRawScore.toFixed(2));
     const score10 = maxRawScore > 0 ? Number(((rawScore / maxRawScore) * 10).toFixed(2)) : 0;
 
-    // Tính chỉ số tốc độ & độ tin cậy dựa trên ĐỒNG HỒ MÁY CHỦ
     const speedRatio = totalExpectedSec > 0 ? Number((serverElapsedSec / totalExpectedSec).toFixed(2)) : 1;
     const flags = Array.isArray(integrity.flags) ? [...integrity.flags] : [];
     let trustScore = typeof integrity.trustScore === "number" ? integrity.trustScore : 100;
@@ -581,7 +822,6 @@ async function handleApi(request, env, url) {
       fbFetch(env, `exam_sessions/${encodeURIComponent(sessionId)}/submitted.json`, "PUT", true)
     ]);
 
-    // Nếu đề đang niêm phong đáp án -> TUYỆT ĐỐI không gửi đáp án & lời giải về trình duyệt
     const reviewLocked = Boolean(
       session.hideAnswersUntilClose && session.closeAt && Date.now() < Date.parse(session.closeAt)
     );
@@ -600,7 +840,7 @@ async function handleApi(request, env, url) {
 }
 
 /* =========================================================================
-   4. HÀM CHẤM ĐIỂM CHUẨN CV 7991 + 64 MÃ LỖI PHÍA MÁY CHỦ
+   5. HÀM CHẤM ĐIỂM CHUẨN CV 7991 + 64 MÃ LỖI PHÍA MÁY CHỦ
 ========================================================================= */
 function gradeQuestionServer(q, ans, sessionItem) {
   const letters = ["A", "B", "C", "D"];
