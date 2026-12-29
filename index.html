@@ -443,7 +443,7 @@
       <div class="flex flex-wrap items-center justify-center gap-2 text-[11px] font-bold text-teal-50">
         <span class="px-2.5 py-1 rounded-full bg-white/10 border border-teal-300/25">✨ Học vui mỗi ngày</span>
         <span class="px-2.5 py-1 rounded-full bg-white/10 border border-teal-300/25">🎉 Phản hồi cảm xúc</span>
-        <span class="px-2.5 py-1 rounded-full bg-white/10 border border-teal-300/25">🌙 Bảo vệ mắt ban đêm</span>
+        <span class="px-2.5 py-1 rounded-full bg-white/10 border border-teal-300/25">🌙 Bảo vệ mắt ban đêm</span><a href="https://github.com/stemquangtrungak/vatly-nguyensuongquan" target="_blank" rel="noopener noreferrer" class="px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/20 border border-teal-300/25 underline">MIT License (GitHub)</a>
       </div>
     </div>
   </footer>
@@ -1627,7 +1627,17 @@
       state.submissions = [];
       state.submissionsQueryScope = "none";
       saveLocalSubmissions();
-      try { localStorage.removeItem(KEYS.PERMISSIONS); } catch {}
+      try {
+        localStorage.removeItem(KEYS.PERMISSIONS);
+        const m2Raw = localStorage.getItem("vl12_m2_report_config_v1");
+        if (m2Raw) {
+          const m2Cfg = JSON.parse(m2Raw);
+          delete m2Cfg.firebaseToken;
+          delete m2Cfg.firebaseRefreshToken;
+          delete m2Cfg.firebaseExpiresAt;
+          localStorage.setItem("vl12_m2_report_config_v1", JSON.stringify(m2Cfg));
+        }
+      } catch {}
       showToast("Đã đăng xuất và xóa bộ đệm phân quyền an toàn!", "info");
       renderApp();
       if (state.firebaseUrl && (state.studentProfile.name || "").trim()) {
@@ -1833,18 +1843,33 @@
       state.firebaseLoading = true;
       updateTopStatusUI();
       try {
-        const bankRes = await fetch(`${state.firebaseUrl}/question_bank.json`);
-        if (!bankRes.ok) {
-          throw new Error(`HTTP ${bankRes.status}`);
+        let remoteVer = null;
+        const localVer = localStorage.getItem("vl12_bank_ver_v1") || "";
+        if (!showNotify && Array.isArray(state.questionBank) && state.questionBank.length > DEFAULT_QUESTION_BANK.length) {
+          try {
+            const vRes = await fetch(`${state.firebaseUrl}/question_bank/__meta_bank_version.json`);
+            if (vRes.ok) remoteVer = await vRes.json();
+          } catch {}
         }
-        const bankData = await bankRes.json();
+        if (remoteVer && typeof remoteVer === "string" && remoteVer === localVer) {
+          state.firebaseConnected = true;
+        } else {
+          const bankRes = await fetch(`${state.firebaseUrl}/question_bank.json`);
+          if (!bankRes.ok) {
+            throw new Error(`HTTP ${bankRes.status}`);
+          }
+          const bankData = await bankRes.json();
 
-        state.firebaseConnected = true;
-        if (bankData && typeof bankData === "object") {
-          const arr = Array.isArray(bankData) ? bankData.filter(Boolean) : Object.values(bankData).filter(Boolean);
-          if (arr.length > 0) {
-            state.questionBank = arr;
-            saveLocalBank();
+          state.firebaseConnected = true;
+          if (bankData && typeof bankData === "object") {
+            const fetchedVer = typeof bankData.__meta_bank_version === "string" ? bankData.__meta_bank_version : "";
+            const arr = (Array.isArray(bankData) ? bankData : Object.values(bankData))
+              .filter(q => q && typeof q === "object" && q.stem && q.type);
+            if (arr.length > 0) {
+              state.questionBank = arr;
+              saveLocalBank();
+              if (fetchedVer) safeLocalSet("vl12_bank_ver_v1", fetchedVer);
+            }
           }
         }
         if (state.teacherUnlocked && state.teacherAuth && state.teacherAuth.idToken) {
@@ -1894,6 +1919,11 @@
           });
           if (!res.ok) throw new Error(formatFirebaseWriteError(res.status));
           state.firebaseConnected = true;
+          const ver = "v" + Date.now();
+          safeLocalSet("vl12_bank_ver_v1", ver);
+          fetch(`${state.firebaseUrl}/question_bank/__meta_bank_version.json${buildAuthQuery(token)}`, {
+            method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(ver)
+          }).catch(() => {});
           return { synced: true };
         } catch (err) {
           showToast("Đã lưu cục bộ nhưng lỗi đẩy lên Firebase: " + err.message, "error");
@@ -3850,7 +3880,7 @@
 
       const diffMeta = getDifficultyMeta(ex.difficulty || "medium");
       const submission = {
-        id: "SUB_" + Date.now(),
+        id: `SUB_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         examCode: ex.examCode,
         scopeLabel: ex.scopeLabel,
         ...(ex.assignmentId ? {
@@ -10882,6 +10912,7 @@ ${safeJson}`;
         pickerLevel: "ALL",
         pickerSearch: "",
         quickChapter: "ALL",
+        quickChapters: ["CH1", "CH2", "CH3", "CH4"],
         quickDifficulty: "medium",
         quickMcq: 8,
         quickTf: 2,
@@ -12392,12 +12423,15 @@ ${safeJson}`;
         const selByLv = { "Biết": 0, "Hiểu": 0, "Vận dụng": 0, "Vận dụng cao": 0 };
         selectedQs.forEach(q => { selByLv[normalizeQuestionLevel(q.level)]++; });
 
-        const asgQuickChs = b.quickChapter === "ALL" ? ["CH1", "CH2", "CH3", "CH4"] : [b.quickChapter];
+        const asgQuickChs = getAsgQuickChapters();
+        const asgQuickAvail = getAvailableCounts(asgQuickChs);
         const asgQuickPreview = previewMatrixBreakdownForConfig(asgQuickChs, b.quickDifficulty, b.quickMcq, b.quickTf, b.quickShort);
         const asgQuickDiffMeta = getDifficultyMeta(b.quickDifficulty);
 
         const pickerPool = state.questionBank.filter(q => {
-          if (b.pickerChapter !== "ALL" && q.chapter !== b.pickerChapter) return false;
+          if (b.pickerChapter === "MATCH_QUICK") {
+            if (!asgQuickChs.includes(q.chapter)) return false;
+          } else if (b.pickerChapter !== "ALL" && q.chapter !== b.pickerChapter) return false;
           if (b.pickerType !== "ALL" && q.type !== b.pickerType) return false;
           if (b.pickerLevel !== "ALL" && normalizeQuestionLevel(q.level) !== b.pickerLevel) return false;
           if (b.pickerSearch.trim()) {
@@ -12572,14 +12606,8 @@ ${safeJson}`;
                           <button type="button" onclick="applyAsgQuickPreset(18,4,6,50)" class="px-2 py-1 rounded-lg bg-amber-300 hover:bg-amber-400 text-slate-950 text-[10.5px] font-extrabold transition">🏆 50p THPT (18-4-6)</button>
                         </div>
                       </div>
-                      <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
-                        <div>
-                          <label class="block text-[11px] font-bold text-slate-600 mb-1">Phạm vi chương</label>
-                          <select onchange="state.asgBuilder.quickChapter = this.value; renderApp();" class="w-full px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-bold">
-                            <option value="ALL" ${b.quickChapter === "ALL" ? "selected" : ""}>Cả 4 chương</option>
-                            ${CHAPTERS.map(c => `<option value="${c.id}" ${b.quickChapter === c.id ? "selected" : ""}>${c.short}</option>`).join("")}
-                          </select>
-                        </div>
+                      ${renderAsgChapterMultiPickerHtml()}
+                      <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
                         <div>
                           <label class="block text-[11px] font-bold text-slate-600 mb-1">Mức độ đề (4 mức)</label>
                           <select onchange="state.asgBuilder.quickDifficulty = this.value; renderApp();" class="w-full px-2.5 py-2 rounded-xl border border-purple-300 bg-white text-xs font-extrabold">
@@ -12590,16 +12618,16 @@ ${safeJson}`;
                           </select>
                         </div>
                         <div>
-                          <label class="block text-[11px] font-bold text-slate-600 mb-1">Số câu Phần I</label>
-                          <input type="number" min="0" max="40" value="${b.quickMcq}" onchange="state.asgBuilder.quickMcq = parseInt(this.value,10)||0; renderApp();" class="w-full px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-black text-center" />
+                          <label class="block text-[11px] font-bold text-slate-600 mb-1">Phần I (Kho: ${asgQuickAvail.mcq})</label>
+                          <input type="number" min="0" max="${asgQuickAvail.mcq}" value="${b.quickMcq}" onchange="state.asgBuilder.quickMcq = Math.max(0, Math.min(${asgQuickAvail.mcq}, parseInt(this.value,10)||0)); renderApp();" class="w-full px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-black text-center" />
                         </div>
                         <div>
-                          <label class="block text-[11px] font-bold text-slate-600 mb-1">Số câu Phần II</label>
-                          <input type="number" min="0" max="10" value="${b.quickTf}" onchange="state.asgBuilder.quickTf = parseInt(this.value,10)||0; renderApp();" class="w-full px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-black text-center" />
+                          <label class="block text-[11px] font-bold text-slate-600 mb-1">Phần II (Kho: ${asgQuickAvail.tf})</label>
+                          <input type="number" min="0" max="${asgQuickAvail.tf}" value="${b.quickTf}" onchange="state.asgBuilder.quickTf = Math.max(0, Math.min(${asgQuickAvail.tf}, parseInt(this.value,10)||0)); renderApp();" class="w-full px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-black text-center" />
                         </div>
                         <div>
-                          <label class="block text-[11px] font-bold text-slate-600 mb-1">Số câu Phần III</label>
-                          <input type="number" min="0" max="20" value="${b.quickShort}" onchange="state.asgBuilder.quickShort = parseInt(this.value,10)||0; renderApp();" class="w-full px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-black text-center" />
+                          <label class="block text-[11px] font-bold text-slate-600 mb-1">Phần III (Kho: ${asgQuickAvail.short})</label>
+                          <input type="number" min="0" max="${asgQuickAvail.short}" value="${b.quickShort}" onchange="state.asgBuilder.quickShort = Math.max(0, Math.min(${asgQuickAvail.short}, parseInt(this.value,10)||0)); renderApp();" class="w-full px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-black text-center" />
                         </div>
                       </div>
                       ${renderFourLevelPreviewBarHtml(asgQuickPreview, "📊 Dự kiến ma trận Đề Đẳng Cấu")}
@@ -12624,20 +12652,17 @@ ${safeJson}`;
                             </button>
                           </div>
                         </div>
-                        <div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-                          <select onchange="state.asgBuilder.quickChapter = this.value; renderApp();" class="px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-bold">
-                            <option value="ALL" ${b.quickChapter === "ALL" ? "selected" : ""}>Cả 4 chương</option>
-                            ${CHAPTERS.map(c => `<option value="${c.id}" ${b.quickChapter === c.id ? "selected" : ""}>${c.short}</option>`).join("")}
-                          </select>
+                        ${renderAsgChapterMultiPickerHtml()}
+                        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                           <select onchange="state.asgBuilder.quickDifficulty = this.value; renderApp();" class="px-2.5 py-2 rounded-xl border border-indigo-300 bg-white text-xs font-extrabold">
                             ${DIFFICULTY_ORDER.map(dk => {
                               const dm = DIFFICULTY_PROFILES[dk];
                               return `<option value="${dk}" ${b.quickDifficulty === dk ? "selected" : ""}>${dm.emoji} ${escapeHTML(dm.label)}</option>`;
                             }).join("")}
                           </select>
-                          <input type="number" min="0" max="40" value="${b.quickMcq}" onchange="state.asgBuilder.quickMcq = parseInt(this.value,10)||0; renderApp();" placeholder="Phần I" title="Số câu Phần I" class="px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-black text-center" />
-                          <input type="number" min="0" max="10" value="${b.quickTf}" onchange="state.asgBuilder.quickTf = parseInt(this.value,10)||0; renderApp();" placeholder="Phần II" title="Số câu Phần II" class="px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-black text-center" />
-                          <input type="number" min="0" max="20" value="${b.quickShort}" onchange="state.asgBuilder.quickShort = parseInt(this.value,10)||0; renderApp();" placeholder="Phần III" title="Số câu Phần III" class="px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-black text-center" />
+                          <input type="number" min="0" max="${asgQuickAvail.mcq}" value="${b.quickMcq}" onchange="state.asgBuilder.quickMcq = Math.max(0, Math.min(${asgQuickAvail.mcq}, parseInt(this.value,10)||0)); renderApp();" placeholder="Phần I" title="Số câu Phần I (Kho: ${asgQuickAvail.mcq})" class="px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-black text-center" />
+                          <input type="number" min="0" max="${asgQuickAvail.tf}" value="${b.quickTf}" onchange="state.asgBuilder.quickTf = Math.max(0, Math.min(${asgQuickAvail.tf}, parseInt(this.value,10)||0)); renderApp();" placeholder="Phần II" title="Số câu Phần II (Kho: ${asgQuickAvail.tf})" class="px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-black text-center" />
+                          <input type="number" min="0" max="${asgQuickAvail.short}" value="${b.quickShort}" onchange="state.asgBuilder.quickShort = Math.max(0, Math.min(${asgQuickAvail.short}, parseInt(this.value,10)||0)); renderApp();" placeholder="Phần III" title="Số câu Phần III (Kho: ${asgQuickAvail.short})" class="px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-black text-center" />
                         </div>
                         ${renderFourLevelPreviewBarHtml(asgQuickPreview, "📊 Dự kiến rút nhanh")}
                       </div>
@@ -12648,6 +12673,7 @@ ${safeJson}`;
                           <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                             <select onchange="state.asgBuilder.pickerChapter = this.value; renderApp();" class="px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] font-bold">
                               <option value="ALL" ${b.pickerChapter === "ALL" ? "selected" : ""}>Tất cả chương</option>
+                              <option value="MATCH_QUICK" ${b.pickerChapter === "MATCH_QUICK" ? "selected" : ""}>🔗 Theo các chương đang ghép (${asgQuickChs.length}C)</option>
                               ${CHAPTERS.map(c => `<option value="${c.id}" ${b.pickerChapter === c.id ? "selected" : ""}>${c.short}</option>`).join("")}
                             </select>
                             <select onchange="state.asgBuilder.pickerType = this.value; renderApp();" class="px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] font-bold">
@@ -12818,7 +12844,7 @@ ${safeJson}`;
                             </button>
                           ` : ""}
 
-                          <button type="button" onclick="confirmDeleteAssignment('${asg.id}')"
+                          <button type="button" onclick="openEditAssignmentWindowModal('${asg.id}')" class="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1 transition" title="Sửa tên hoặc gia hạn giờ đóng đề"><i data-lucide="clock" class="w-3.5 h-3.5"></i><span>Sửa / Gia hạn</span></button><button type="button" onclick="confirmDeleteAssignment('${asg.id}')"
                             class="p-2 rounded-xl text-rose-600 hover:bg-rose-50 transition" title="Xóa đề giao này">
                             <i data-lucide="trash-2" class="w-4 h-4"></i>
                           </button>
@@ -12848,23 +12874,158 @@ ${safeJson}`;
         renderApp();
       };
 
+      function getAsgQuickChapters() {
+        const validIds = CHAPTERS.map(c => c.id);
+        const b = state.asgBuilder;
+        if (Array.isArray(b.quickChapters) && b.quickChapters.length > 0) {
+          const clean = validIds.filter(id => b.quickChapters.includes(id));
+          if (clean.length > 0) return clean;
+        }
+        return (b.quickChapter === "ALL" || !validIds.includes(b.quickChapter)) ? [...validIds] : [b.quickChapter];
+      }
+
+      function clampAsgQuickCounts() {
+        const av = getAvailableCounts(getAsgQuickChapters());
+        state.asgBuilder.quickMcq = Math.max(0, Math.min(Number(state.asgBuilder.quickMcq || 0), av.mcq));
+        state.asgBuilder.quickTf = Math.max(0, Math.min(Number(state.asgBuilder.quickTf || 0), av.tf));
+        state.asgBuilder.quickShort = Math.max(0, Math.min(Number(state.asgBuilder.quickShort || 0), av.short));
+      }
+
+      window.toggleAsgQuickChapter = function (chId) {
+        const set = new Set(getAsgQuickChapters());
+        if (set.has(chId)) {
+          if (set.size <= 1) { showToast("Cần giữ lại ít nhất 1 chương để giao đề!", "warning"); return; }
+          set.delete(chId);
+        } else set.add(chId);
+        const next = CHAPTERS.map(c => c.id).filter(id => set.has(id));
+        state.asgBuilder.quickChapters = next;
+        state.asgBuilder.quickChapter = next.length === CHAPTERS.length ? "ALL" : next.join(",");
+        clampAsgQuickCounts();
+        renderApp();
+      };
+
+      window.setAsgQuickChaptersPreset = function (chIds) {
+        const validIds = CHAPTERS.map(c => c.id);
+        const next = Array.isArray(chIds) ? validIds.filter(id => chIds.includes(id)) : [...validIds];
+        const finalChs = next.length > 0 ? next : [...validIds];
+        state.asgBuilder.quickChapters = finalChs;
+        state.asgBuilder.quickChapter = finalChs.length === CHAPTERS.length ? "ALL" : finalChs.join(",");
+        clampAsgQuickCounts();
+        renderApp();
+      };
+
+      function renderAsgChapterMultiPickerHtml() {
+        const chs = getAsgQuickChapters();
+        const av = getAvailableCounts(chs);
+        const isAll4 = chs.length === CHAPTERS.length;
+        const isHK1 = chs.length === 2 && chs.includes("CH1") && chs.includes("CH2");
+        const isHK2 = chs.length === 2 && chs.includes("CH3") && chs.includes("CH4");
+        return `
+          <div class="space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-[11px] font-extrabold uppercase text-slate-600">
+                Phạm vi chương <span class="text-teal-700 normal-case font-bold">(Tick chọn 1 hoặc ghép nhiều chương tùy ý)</span>
+              </span>
+              <div class="flex flex-wrap items-center gap-1">
+                <button type="button" onclick="setAsgQuickChaptersPreset(['CH1','CH2','CH3','CH4'])" class="px-2 py-1 rounded-lg text-[10.5px] font-bold border transition ${isAll4 ? "bg-[#004D40] text-white border-[#004D40]" : "bg-white text-slate-600 border-slate-300 hover:border-teal-500"}">🌈 Cả 4 chương</button>
+                <button type="button" onclick="setAsgQuickChaptersPreset(['CH1','CH2'])" class="px-2 py-1 rounded-lg text-[10.5px] font-bold border transition ${isHK1 ? "bg-[#004D40] text-white border-[#004D40]" : "bg-white text-slate-600 border-slate-300 hover:border-teal-500"}">📘 HKI (C1 + C2)</button>
+                <button type="button" onclick="setAsgQuickChaptersPreset(['CH3','CH4'])" class="px-2 py-1 rounded-lg text-[10.5px] font-bold border transition ${isHK2 ? "bg-[#004D40] text-white border-[#004D40]" : "bg-white text-slate-600 border-slate-300 hover:border-teal-500"}">📗 HKII (C3 + C4)</button>
+              </div>
+            </div>
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-2">
+              ${CHAPTERS.map(ch => {
+                const active = chs.includes(ch.id);
+                const chAv = getAvailableCounts([ch.id]);
+                return `
+                  <button type="button" onclick="toggleAsgQuickChapter('${ch.id}')" class="text-left p-2.5 rounded-xl border-2 transition flex items-start gap-2 ${active ? "border-teal-600 bg-white shadow-sm ring-2 ring-teal-500/15" : "border-slate-200 bg-white/70 hover:border-teal-400 opacity-75"}">
+                    <span class="w-4 h-4 mt-0.5 rounded shrink-0 flex items-center justify-center border-2 ${active ? "bg-teal-600 border-teal-600 text-white" : "bg-white border-slate-300 text-transparent"}"><i data-lucide="check" class="w-3 h-3"></i></span>
+                    <div class="min-w-0 flex-1">
+                      <div class="text-xs font-extrabold ${active ? "text-teal-900" : "text-slate-700"}">${escapeHTML(ch.short)}</div>
+                      <div class="text-[10px] text-slate-500 mt-0.5">I:${chAv.mcq} • II:${chAv.tf} • III:${chAv.short} (${chAv.total})</div>
+                    </div>
+                  </button>`;
+              }).join("")}
+            </div>
+            <div class="text-[11px] font-semibold text-teal-900 flex flex-wrap items-center gap-1.5">
+              <span>✅ Đang chọn: <strong>${escapeHTML(formatSelectedChaptersLabel(chs))}</strong></span>
+              <span class="text-slate-400">•</span>
+              <span>Kho khả dụng: <strong>${av.total} câu</strong> (P.I: ${av.mcq} • P.II: ${av.tf} • P.III: ${av.short})</span>
+            </div>
+          </div>`;
+      }
+
       window.quickPickFixedQuestionsFromMatrix = function () {
         const b = state.asgBuilder;
-        const chs = b.quickChapter === "ALL" ? ["CH1", "CH2", "CH3", "CH4"] : [b.quickChapter];
+        const chs = getAsgQuickChapters();
         const pool = getPoolForChapters(chs);
         const p1 = pickQuestionsFromPool(pool.filter(q => q.type === "mcq"), b.quickMcq, false, true, b.quickDifficulty, chs);
         const p2 = pickQuestionsFromPool(pool.filter(q => q.type === "tf"), b.quickTf, false, true, b.quickDifficulty, chs);
         const p3 = pickQuestionsFromPool(pool.filter(q => q.type === "short"), b.quickShort, false, true, b.quickDifficulty, chs);
         b.questionIds = [...p1, ...p2, ...p3].map(q => q.id);
-        showToast(`Đã rút & khóa ${b.questionIds.length} câu hỏi làm Đề Chuẩn Chung!`, "success");
+        showToast(`Đã rút & khóa ${b.questionIds.length} câu (${formatSelectedChaptersLabel(chs)}) làm Đề Chuẩn Chung!`, "success");
         renderApp();
       };
 
       window.applyAsgQuickPreset = function (mcq, tf, short, dur) {
-        state.asgBuilder.quickMcq = mcq;
-        state.asgBuilder.quickTf = tf;
-        state.asgBuilder.quickShort = short;
+        const av = getAvailableCounts(getAsgQuickChapters());
+        state.asgBuilder.quickMcq = Math.min(mcq, av.mcq);
+        state.asgBuilder.quickTf = Math.min(tf, av.tf);
+        state.asgBuilder.quickShort = Math.min(short, av.short);
         state.asgBuilder.durationMin = dur;
+        renderApp();
+      };
+
+      window.openEditAssignmentWindowModal = function (asgId) {
+        const asg = state.assignments.find(a => a.id === asgId);
+        if (!asg) return;
+        openModal({
+          title: `<i data-lucide="clock" class="w-5 h-5 text-amber-300"></i> Sửa tên &amp; Gia hạn giờ đề giao`,
+          maxWidthClass: "max-w-lg",
+          bodyHtml: `
+            <div class="space-y-3 text-xs sm:text-sm">
+              <div>
+                <label class="block font-bold text-slate-600 mb-1">Tên bài kiểm tra</label>
+                <input id="ea-title" type="text" value="${escapeHTML(asg.title)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-bold" />
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block font-bold text-slate-600 mb-1">Giờ mở đề</label>
+                  <input id="ea-open" type="datetime-local" value="${escapeHTML(asg.openAt || "")}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold" />
+                </div>
+                <div>
+                  <label class="block font-bold text-slate-600 mb-1">Giờ đóng đề (Gia hạn)</label>
+                  <input id="ea-close" type="datetime-local" value="${escapeHTML(asg.closeAt || "")}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold" />
+                </div>
+              </div>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block font-bold text-slate-600 mb-1">Thời lượng (phút)</label>
+                  <input id="ea-dur" type="number" min="5" max="120" value="${Number(asg.durationMin || 15)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-black" />
+                </div>
+                <div>
+                  <label class="block font-bold text-slate-600 mb-1">Số lượt tối đa (0 = tự do)</label>
+                  <input id="ea-att" type="number" min="0" max="20" value="${Number(asg.maxAttempts ?? 1)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-black" />
+                </div>
+              </div>
+            </div>`,
+          footerHtml: `
+            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl text-xs font-bold text-slate-600">Hủy</button>
+            <button type="button" onclick="saveEditAssignmentWindow('${asgId}')" class="px-5 py-2 rounded-xl text-xs font-extrabold bg-[#004D40] text-white">Lưu &amp; Đồng bộ Firebase</button>`
+        });
+      };
+
+      window.saveEditAssignmentWindow = async function (asgId) {
+        const asg = state.assignments.find(a => a.id === asgId);
+        if (!asg) return;
+        const t = (document.getElementById("ea-title")?.value || "").trim();
+        if (t) asg.title = t;
+        asg.openAt = document.getElementById("ea-open")?.value || "";
+        asg.closeAt = document.getElementById("ea-close")?.value || "";
+        asg.durationMin = Math.max(5, Math.min(120, parseInt(document.getElementById("ea-dur")?.value || "15", 10)));
+        asg.maxAttempts = Math.max(0, parseInt(document.getElementById("ea-att")?.value || "1", 10));
+        await persistAssignmentToStore(asg);
+        closeModal();
+        showToast("✅ Đã cập nhật thông tin & gia hạn giờ đề giao!", "success");
         renderApp();
       };
 
@@ -12923,8 +13084,19 @@ ${safeJson}`;
           hideAnswersUntilClose: Boolean(b.hideAnswersUntilClose),
           manualUnlockReview: false,
           questionIds: b.mode === "fixed_shuffled" ? [...b.questionIds] : [],
+          scopeLabel: formatSelectedChaptersLabel(
+            b.mode === "fixed_shuffled"
+              ? (CHAPTERS.map(c => c.id).filter(id => (b.questionIds || []).some(qId => state.questionBank.find(q => q.id === qId)?.chapter === id)).length > 0
+                  ? CHAPTERS.map(c => c.id).filter(id => (b.questionIds || []).some(qId => state.questionBank.find(q => q.id === qId)?.chapter === id))
+                  : getAsgQuickChapters())
+              : getAsgQuickChapters()
+          ),
           matrixConfig: {
-            selectedChapters: b.quickChapter === "ALL" ? ["CH1", "CH2", "CH3", "CH4"] : [b.quickChapter],
+            selectedChapters: b.mode === "fixed_shuffled"
+              ? (CHAPTERS.map(c => c.id).filter(id => (b.questionIds || []).some(qId => state.questionBank.find(q => q.id === qId)?.chapter === id)).length > 0
+                  ? CHAPTERS.map(c => c.id).filter(id => (b.questionIds || []).some(qId => state.questionBank.find(q => q.id === qId)?.chapter === id))
+                  : getAsgQuickChapters())
+              : getAsgQuickChapters(),
             difficulty: b.quickDifficulty,
             mcqCount: Number(b.quickMcq || 0),
             tfCount: Number(b.quickTf || 0),
@@ -15129,7 +15301,7 @@ YÊU CẦU ĐẦU RA: Trả về DUY NHẤT một đối tượng JSON hợp l�
                                   : "bg-slate-100 text-slate-600 border-slate-300"
                               }">${(st.cohort || "TREATMENT") === "TREATMENT" ? "🧪 Tác động" : "⚪ Đối chứng"}</button>
                           </td>
-                          <td class="py-2 px-2.5 text-center font-mono font-bold text-indigo-700">${escapeHTML(st.pin || "—")}</td>
+                          <td class="py-2 px-2.5 text-center font-mono font-bold text-indigo-700">${st.pinHash ? "🔐 SHA-256" : escapeHTML(st.pin || "—")}</td>
                           <td class="py-2 px-2.5 text-right">
                             <button type="button" onclick="window._removeRosterStudent('${cls}', ${idx})"
                               class="text-rose-600 hover:underline font-bold">Xóa</button>
@@ -15866,7 +16038,7 @@ YÊU CẦU ĐẦU RA: Trả về DUY NHẤT một đối tượng JSON hợp l�
           <select id="${inputId}-roster-sel"
             class="flex-1 min-w-0 px-3 py-2 rounded-xl border-2 border-teal-500 bg-teal-50/40 text-slate-900 text-xs sm:text-sm font-bold outline-none focus:border-[#004D40]">
             <option value="">-- Chọn tên trong Sổ lớp ${escapeHTML(cls)} (${students.length} HS) --</option>
-            ${students.map(s => `<option value="${escapeHTML(s.fullName)}" ${curName === s.fullName ? "selected" : ""}>${s.stt}. ${escapeHTML(s.fullName)}${s.pin ? " 🔐" : ""}</option>`).join("")}
+            ${students.map(s => `<option value="${escapeHTML(s.fullName)}" ${curName === s.fullName ? "selected" : ""}>${s.stt}. ${escapeHTML(s.fullName)}${(s.pin || s.pinHash) ? " 🔐" : ""}</option>`).join("")}
           </select>
         </div>
         <div class="flex items-center justify-between text-[10.5px]">
@@ -15888,7 +16060,7 @@ YÊU CẦU ĐẦU RA: Trả về DUY NHẤT một đối tượng JSON hợp l�
             return !kw || norm.includes(kw) || String(s.stt) === kw;
           });
           selEl.innerHTML = `<option value="">-- Chọn tên (${filtered.length}/${students.length} HS) --</option>` +
-            filtered.map(s => `<option value="${escapeHTML(s.fullName)}" ${state.studentProfile.name === s.fullName ? "selected" : ""}>${s.stt}. ${escapeHTML(s.fullName)}${s.pin ? " 🔐" : ""}</option>`).join("");
+            filtered.map(s => `<option value="${escapeHTML(s.fullName)}" ${state.studentProfile.name === s.fullName ? "selected" : ""}>${s.stt}. ${escapeHTML(s.fullName)}${(s.pin || s.pinHash) ? " 🔐" : ""}</option>`).join("");
           if (filtered.length === 1 && kw.length >= 2) {
             selEl.value = filtered[0].fullName;
             state.studentProfile.name = filtered[0].fullName;
@@ -16148,7 +16320,7 @@ YÊU CẦU ĐẦU RA: Trả về DUY NHẤT một đối tượng JSON hợp l�
       const { pin, ...rest } = s;
       hashedStudents.push({ ...rest, pinHash });
     }
-    state.classRosters[cls] = { className: cls, updatedAt: new Date().toISOString(), students: hashedStudents };
+    state.classRosters[cls] = { className: cls, updatedAt: new Date().toISOString(), students: hashedStudents }; if (typeof idbSet === "function" && state.idbReady) idbSet("vl12_dyn_class_rosters_v1", state.classRosters); else safeLocalSet("vl12_dyn_class_rosters_v1", JSON.stringify(state.classRosters));
     if (state.firebaseUrl) {
       try {
         const token = await getTeacherAuthToken();
@@ -16325,15 +16497,1851 @@ YÊU CẦU ĐẦU RA: Trả về DUY NHẤT một đối tượng JSON hợp l�
   };
 })();
 </script>
-<footer style="text-align:center;padding:16px;font-size:13px;opacity:0.85;line-height:1.6;">
-  Mã nguồn mở (MIT License):
-  <a href="https://github.com/stemquangtrungak/vatly-nguyensuongquan" target="_blank" rel="noopener noreferrer">
-    stemquangtrungak/vatly-nguyensuongquan
-  </a>
-  <br />
-  <span style="font-size:12px;">
-    Lưu ý bản quyền: MIT License chỉ áp dụng cho mã nguồn ứng dụng; câu hỏi/học liệu ôn tập biên soạn theo định hướng GDPT 2018 (không trích nguyên văn SGK có bản quyền, có ghi nhận nguồn tham khảo nếu áp dụng).
-  </span>
-</footer>
+<!-- =========================================================================
+     GÓI NÂNG CẤP CẤP ĐỘ 1 PROMAX v3.0 — GIÁM SÁT LIÊM CHÍNH CHUYÊN SÂU
+     • Multi-Sensor Proctor (Rời màn hình đo giây, Chia màn hình, Fullscreen, DevTools, Copy, Multi-tab)
+     • Tương quan tra cứu đáp án (Lookup Correlator) & Đồng hồ kép chống đóng băng
+     • Chống hack đáp án siêu tốc, Phát hiện cùng lúc làm nhanh / trùng bài (Collusion)
+     • Chống cày/rút ruột kho + Khóa cửa sau tab Luyện tập + Khóa Luyện tập toàn trường (/app_settings)
+     • Trung tâm Giám sát Liêm chính 4 tab + Timeline trong Soi bài + Xuất CSV Liêm chính
+========================================================================= -->
+<style id="vl12-integrity-promax-css">
+  body.exam-strict-active [id^="ex-card-"] {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  body.exam-strict-active [id^="ex-card-"] input,
+  body.exam-strict-active [id^="ex-card-"] textarea {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+  @keyframes proctorPulseRed {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(225, 29, 72, 0.38); }
+    50% { box-shadow: 0 0 0 10px rgba(225, 29, 72, 0); }
+  }
+  .proctor-pulse-red {
+    animation: proctorPulseRed 1.8s infinite;
+  }
+  body.dark-mode .proctor-overlay-card {
+    background-color: #13212c !important;
+    color: #f1f5f9 !important;
+    border-color: #f43f5e !important;
+  }
+</style>
+
+<script id="vl12-integrity-promax-v3">
+(function () {
+  "use strict";
+
+  if (window.__VL12_PROCTOR_V3_ACTIVE) return;
+  window.__VL12_PROCTOR_V3_ACTIVE = true;
+
+  const SETTINGS_KEY = "vl12_app_settings_v3";
+  const BANK_AUDIT_KEY = "vl12_bank_audit_v3";
+  const LOCK_CHANNEL_NAME = "vl12_proctor_lock_v3";
+  const LOCK_PING_STORAGE = "vl12_proctor_tab_ping_v3";
+  const TAB_ID = "TAB_" + Math.random().toString(36).slice(2, 10) + "_" + Date.now();
+
+  /* =========================================================================
+     0. VÁ CÁC LỖI NỀN & SIẾT CHẶT BẢO MẬT TỰ ĐỘNG
+  ========================================================================= */
+  // 0.1 Vô hiệu hóa bộ đếm rời trang cũ để tránh đếm trùng với ProctorVault v3
+  window.recordExamLeaveEvent = function () {};
+
+  // 0.2 Vá lỗi quên lưu IndexedDB/localStorage trong _clearPinsForRoster
+  const _origClearPinsV3 = window._clearPinsForRoster;
+  if (typeof _origClearPinsV3 === "function") {
+    window._clearPinsForRoster = async function (cls) {
+      const res = await _origClearPinsV3.apply(this, arguments);
+      try {
+        if (typeof idbSet === "function" && state.idbReady) {
+          idbSet("vl12_dyn_class_rosters_v1", state.classRosters || {});
+        } else if (typeof safeLocalSet === "function") {
+          safeLocalSet("vl12_dyn_class_rosters_v1", JSON.stringify(state.classRosters || {}));
+        }
+      } catch {}
+      return res;
+    };
+  }
+
+  // 0.3 Tự động dọn Token/API Key tạm sau 15 giây khi mở Báo cáo Mô hình 2 trên máy dùng chung
+  const _origOpenM2HubV3 = window.openModel2ReportHub;
+  if (typeof _origOpenM2HubV3 === "function") {
+    window.openModel2ReportHub = function () {
+      _origOpenM2HubV3.apply(this, arguments);
+      setTimeout(() => {
+        try {
+          const cur = JSON.parse(localStorage.getItem("vl12_m2_report_config_v1") || "{}");
+          delete cur.firebaseToken;
+          delete cur.firebaseRefreshToken;
+          delete cur.firebaseExpiresAt;
+          delete cur.geminiApiKey;
+          localStorage.setItem("vl12_m2_report_config_v1", JSON.stringify(cur));
+        } catch {}
+      }, 15000);
+    };
+  }
+
+  // 0.4 Nâng cấp Rules chuẩn Firebase (thêm app_settings + luật .validate chống spam/sửa điểm)
+  window.buildRecommendedFirebaseRules = function () {
+    const rootUid = (typeof ROOT_ADMIN_UIDS !== "undefined" && Array.isArray(ROOT_ADMIN_UIDS) && ROOT_ADMIN_UIDS[0])
+      ? String(ROOT_ADMIN_UIDS[0]).trim() : "";
+    const adminUid = rootUid || state.teacherAuth?.uid || "DAN_USER_UID_QUAN_TRI_VIEN_VAO_DAY";
+    return JSON.stringify({
+      rules: {
+        app_settings: {
+          ".read": true,
+          ".write": "auth != null"
+        },
+        question_bank: {
+          ".read": true,
+          ".write": `auth != null && auth.uid === '${adminUid}'`
+        },
+        teacher_permissions: {
+          ".read": "auth != null",
+          ".write": `auth != null && auth.uid === '${adminUid}'`
+        },
+        assignments: {
+          ".read": true,
+          ".write": "auth != null"
+        },
+        custom_classes: {
+          ".read": true,
+          "$classId": {
+            ".write": "auth != null",
+            "members": {
+              "$studentKey": {
+                ".write": true,
+                ".validate": "!newData.exists() || (newData.hasChildren(['studentName', 'homeClass']) && newData.child('studentName').isString() && newData.child('studentName').val().length <= 120)"
+              }
+            }
+          }
+        },
+        class_rosters: {
+          ".read": true,
+          ".write": "auth != null"
+        },
+        model2_cycles: {
+          ".read": "auth != null",
+          ".write": "auth != null"
+        },
+        model2_custom_errors: {
+          ".read": true,
+          ".write": "auth != null"
+        },
+        submissions: {
+          ".read": true,
+          ".indexOn": ["studentKey", "className", "assignmentId", "examCode"],
+          "$subId": {
+            ".write": "!data.exists() || auth != null",
+            ".validate": "auth != null || (newData.hasChildren(['studentName', 'className', 'score10', 'submittedAt']) && newData.child('studentName').isString() && newData.child('studentName').val().length >= 2 && newData.child('studentName').val().length <= 120 && newData.child('score10').isNumber() && newData.child('score10').val() >= 0 && newData.child('score10').val() <= 10 && (!newData.child('timeSpentSec').exists() || (newData.child('timeSpentSec').isNumber() && newData.child('timeSpentSec').val() >= 1)))"
+          }
+        }
+      }
+    }, null, 2);
+  };
+
+  /* =========================================================================
+     1. CẤU HÌNH TOÀN TRƯỜNG (/app_settings) & KHÓA TAB LUYỆN TẬP
+  ========================================================================= */
+  state.appSettings = {
+    lockPracticeTab: false,
+    lockPracticeMessage: "Giáo viên đang tạm khóa mục Luyện tập tự do để tổ chức kiểm tra tập trung.",
+    updatedAt: "",
+    updatedBy: ""
+  };
+  try {
+    const savedSet = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "null");
+    if (savedSet && typeof savedSet === "object") {
+      state.appSettings = { ...state.appSettings, ...savedSet };
+    }
+  } catch {}
+
+  async function syncAppSettingsFromFirebase() {
+    if (!state.firebaseUrl) return false;
+    try {
+      const res = await fetch(`${state.firebaseUrl}/app_settings.json`);
+      if (!res.ok) return false;
+      const data = await res.json();
+      if (data && typeof data === "object") {
+        state.appSettings = { ...state.appSettings, ...data };
+        try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.appSettings)); } catch {}
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  window.toggleSchoolPracticeLockdown = async function () {
+    const perm = typeof getCurrentTeacherPermission === "function" ? getCurrentTeacherPermission() : null;
+    if (!perm || !perm.active || ["disabled", "unassigned", "rules_error", "loading"].includes(perm.role)) {
+      showToast("Bạn không có quyền thay đổi chế độ khóa phòng thi!", "error");
+      return;
+    }
+    const nextVal = !Boolean(state.appSettings.lockPracticeTab);
+    const updated = {
+      ...state.appSettings,
+      lockPracticeTab: nextVal,
+      updatedAt: new Date().toISOString(),
+      updatedBy: perm.displayName || state.teacherAuth?.email || "Giáo viên"
+    };
+    state.appSettings = updated;
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(updated)); } catch {}
+
+    let synced = false;
+    if (state.firebaseUrl) {
+      try {
+        const token = await getTeacherAuthToken();
+        if (!token) throw new Error("Hết phiên đăng nhập GV.");
+        const res = await fetch(`${state.firebaseUrl}/app_settings.json${buildAuthQuery(token)}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(updated)
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status} — Hãy cập nhật Rules mới có nhánh "app_settings"!`);
+        synced = true;
+      } catch (err) {
+        showToast("Đã bật cục bộ nhưng lỗi đẩy Firebase: " + err.message, "warning");
+      }
+    }
+    showToast(
+      nextVal
+        ? `🔒 Đã KHÓA tab Luyện tập tự do toàn trường${synced ? " (đã đồng bộ Firebase)" : ""}!`
+        : `🔓 Đã MỞ LẠI tab Luyện tập tự do cho học sinh${synced ? " (đã đồng bộ Firebase)" : ""}!`,
+      nextVal ? "warning" : "success"
+    );
+    if (document.getElementById("integrity-cc-root")) {
+      window.openIntegrityCommandCenterModal(integrityUI.tab);
+    } else {
+      renderApp();
+    }
+  };
+
+  /* =========================================================================
+     2. ĐÓNG KÍN CỬA SAU: ẨN CÂU HỎI ĐỀ GV GIAO ĐANG MỞ KHỎI LUYỆN TẬP & SINH ĐỀ
+  ========================================================================= */
+  function getActiveLockedAssignmentQuestionIds() {
+    const locked = new Set();
+    if (state.role !== "student") return locked;
+    const now = Date.now();
+    (state.assignments || []).forEach(asg => {
+      if (!asg || !asg.hideAnswersUntilClose || asg.manualUnlockReview) return;
+      const openMs = asg.openAt ? new Date(asg.openAt).getTime() : null;
+      const closeMs = asg.closeAt ? new Date(asg.closeAt).getTime() : null;
+      if (openMs && !Number.isNaN(openMs) && now < openMs) return;
+      if (closeMs && !Number.isNaN(closeMs) && now > closeMs) return;
+      (asg.questionIds || []).forEach(id => { if (id) locked.add(id); });
+    });
+    return locked;
+  }
+
+  const _origGetPoolV3 = window.getPoolForChapters;
+  if (typeof _origGetPoolV3 === "function") {
+    window.getPoolForChapters = function (chaptersOrScope, includeMissingImages = false) {
+      const pool = _origGetPoolV3.apply(this, arguments);
+      if (state.role !== "student") return pool;
+      const locked = getActiveLockedAssignmentQuestionIds();
+      if (locked.size === 0) return pool;
+      return pool.filter(q => !locked.has(q.id));
+    };
+  }
+
+  const _origRenderPracticeV3 = window.renderStudentPracticeView;
+  if (typeof _origRenderPracticeV3 === "function") {
+    window.renderStudentPracticeView = function () {
+      if (state.role === "student" && state.appSettings && state.appSettings.lockPracticeTab) {
+        return `
+          <div class="max-w-2xl mx-auto bg-white rounded-2xl border-2 border-amber-400 shadow-md p-8 text-center space-y-4 my-6">
+            <div class="w-16 h-16 rounded-2xl bg-amber-100 text-amber-700 mx-auto flex items-center justify-center text-3xl">🔒</div>
+            <h2 class="text-xl font-black text-slate-900">Mục Luyện tập tự do đang tạm khóa</h2>
+            <p class="text-sm text-slate-600 leading-relaxed">
+              ${escapeHTML(state.appSettings.lockPracticeMessage || "Giáo viên đang tạm khóa mục Luyện tập tự do để đảm bảo công bằng trong khung giờ kiểm tra.")}
+            </p>
+            <div class="pt-2 flex flex-wrap justify-center gap-2.5">
+              <button type="button" onclick="setStudentTab('assignments')"
+                class="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#004D40] to-teal-700 text-white text-sm font-extrabold shadow transition">
+                📋 Sang mục Đề GV giao ngay →
+              </button>
+              <button type="button" onclick="setStudentTab('profile')"
+                class="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-bold transition">
+                Xem Hồ sơ của tôi
+              </button>
+            </div>
+          </div>
+        `;
+      }
+
+      const locked = getActiveLockedAssignmentQuestionIds();
+      if (locked.size === 0) {
+        return _origRenderPracticeV3.apply(this, arguments);
+      }
+
+      // Tạm ẩn các câu đang nằm trong Đề GV giao niêm phong trong suốt lúc render
+      const origBank = state.questionBank;
+      const hiddenCount = origBank.filter(q => locked.has(q.id)).length;
+      state.questionBank = origBank.filter(q => !locked.has(q.id));
+      let html = "";
+      try {
+        html = _origRenderPracticeV3.apply(this, arguments);
+      } finally {
+        state.questionBank = origBank;
+      }
+      const shieldBanner = hiddenCount > 0 ? `
+        <div class="mb-4 p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 flex items-center gap-2.5 font-semibold">
+          <span class="text-base">🛡️</span>
+          <span>Hệ thống đã tự động bảo mật và tạm ẩn <strong>${hiddenCount} câu hỏi</strong> thuộc Đề kiểm tra Giáo viên đang mở. Các câu hỏi này sẽ tự mở lại sau giờ đóng đề!</span>
+        </div>
+      ` : "";
+      return shieldBanner + html;
+    };
+  }
+
+  /* =========================================================================
+     3. BỘ ĐẾM CHỐNG CÀY / RÚT RUỘT KHO CÂU HỎI (BANK AUDIT ENGINE)
+  ========================================================================= */
+  function getTodayKey() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  function loadBankAudit() {
+    const today = getTodayKey();
+    try {
+      const raw = JSON.parse(localStorage.getItem(BANK_AUDIT_KEY) || "null");
+      if (raw && raw.day === today) {
+        return {
+          day: today,
+          starts: Array.isArray(raw.starts) ? raw.starts : [],
+          quickSubmits: Number(raw.quickSubmits || 0),
+          lastGenAt: Number(raw.lastGenAt || 0)
+        };
+      }
+    } catch {}
+    return { day: today, starts: [], quickSubmits: 0, lastGenAt: 0 };
+  }
+
+  function saveBankAudit(audit) {
+    try { localStorage.setItem(BANK_AUDIT_KEY, JSON.stringify(audit)); } catch {}
+  }
+
+  function recordSelfExamStart() {
+    const audit = loadBankAudit();
+    const now = Date.now();
+    audit.starts.push(now);
+    audit.starts = audit.starts.filter(ts => now - ts <= 3600 * 1000);
+    audit.lastGenAt = now;
+    saveBankAudit(audit);
+    return audit;
+  }
+
+  function getBankCoverageMetrics() {
+    const totalBank = Math.max(1, (state.questionBank || []).length);
+    const seenIds = Array.isArray(state.tracker?.seenIds) ? state.tracker.seenIds : [];
+    const wrongIds = Array.isArray(state.tracker?.wrongIds) ? state.tracker.wrongIds : [];
+    const bankSet = new Set((state.questionBank || []).map(q => q.id));
+    const validSeen = seenIds.filter(id => bankSet.has(id));
+    const wrongSet = new Set(wrongIds);
+    const masteredCount = validSeen.filter(id => !wrongSet.has(id)).length;
+    const audit = loadBankAudit();
+    const now = Date.now();
+    const burstExams15m = audit.starts.filter(ts => now - ts <= 15 * 60 * 1000).length;
+    return {
+      totalBank,
+      seenCount: validSeen.length,
+      masteredCount,
+      bankCoveragePct: Math.min(100, Math.round((validSeen.length / totalBank) * 100)),
+      bankMasteredPct: Math.min(100, Math.round((masteredCount / totalBank) * 100)),
+      burstExams15m,
+      quickRevealCount: audit.quickSubmits
+    };
+  }
+
+  /* =========================================================================
+     4. KÉT SẮT GIÁM SÁT TRONG CLOSURE (PROCTOR VAULT — KHÔNG THỂ XÓA BẰNG F12)
+  ========================================================================= */
+  const FLAG_META = {
+    DEVTOOLS_OPEN:         { label: "Mở DevTools (F12)",          severity: "critical", cls: "bg-rose-600 text-white" },
+    DEVTOOLS_KEY:          { label: "Bấm phím mở DevTools",       severity: "critical", cls: "bg-rose-600 text-white" },
+    VAR_TAMPER:            { label: "Can thiệp biến (F12)",       severity: "critical", cls: "bg-rose-700 text-white" },
+    CLOCK_TAMPER:          { label: "Can thiệp đồng hồ thi",      severity: "critical", cls: "bg-rose-700 text-white" },
+    AUTO_SUBMIT_VIOLATION: { label: "Tự thu bài do vi phạm",      severity: "critical", cls: "bg-rose-700 text-white" },
+    SPEED_HACK_SUSPECT:    { label: "Siêu tốc nghi hack đáp án",  severity: "critical", cls: "bg-rose-600 text-white" },
+    LOOKUP_SUSPECT:        { label: "Rời màn hình → Đúng tức thì",severity: "high",     cls: "bg-orange-600 text-white" },
+    MULTI_TAB:             { label: "Mở song song nhiều tab",     severity: "high",     cls: "bg-rose-500 text-white" },
+    LEAVE_LONG:            { label: "Rời màn hình lâu (≥8s)",     severity: "high",     cls: "bg-amber-600 text-white" },
+    SPLIT_SCREEN:          { label: "Chia đôi màn hình",          severity: "high",     cls: "bg-amber-600 text-white" },
+    COPY_ATTEMPT:          { label: "Cố sao chép đề",             severity: "medium",   cls: "bg-amber-500 text-slate-950" },
+    SCREENSHOT_KEY:        { label: "Chụp màn hình",              severity: "medium",   cls: "bg-amber-500 text-slate-950" },
+    EXIT_FULLSCREEN:       { label: "Thoát Toàn màn hình",        severity: "medium",   cls: "bg-amber-500 text-slate-950" },
+    BANK_HARVEST_SUSPECT:  { label: "Nghi vấn cày/rút ruột kho",  severity: "high",     cls: "bg-purple-600 text-white" },
+    RUSHED_GUESSING:       { label: "Khoanh bừa / làm đối phó",   severity: "notice",   cls: "bg-slate-200 text-slate-800" },
+    LEAVE_SHORT:           { label: "Rời màn hình ngắn (3–7s)",   severity: "notice",   cls: "bg-amber-100 text-amber-900" },
+    LEAVE_BRIEF:           { label: "Thông báo / rời <3s",        severity: "low",      cls: "bg-slate-100 text-slate-600" },
+    BANK_MASTER_100:       { label: "Chinh phục kho chăm chỉ",    severity: "positive", cls: "bg-emerald-100 text-emerald-800" }
+  };
+
+  let vault = null;
+  let watchdogTimer = null;
+  let warningLockTimer = null;
+  let devtoolsConsecutiveTicks = 0;
+  let broadcastChan = null;
+
+  function createFreshVault(ex, proctorCfg = null) {
+    const isAsg = Boolean(ex && ex.assignmentId);
+    const cfg = proctorCfg || (isAsg
+      ? { strictMode: true, autoSubmit: false, maxLeaves: 3, maxAwaySec: 45 }
+      : { strictMode: false, autoSubmit: false, maxLeaves: 99, maxAwaySec: 9999 });
+    return {
+      active: true,
+      examCode: ex?.examCode || "",
+      isAssignment: isAsg,
+      strictMode: Boolean(cfg.strictMode),
+      autoSubmit: Boolean(cfg.autoSubmit),
+      maxLeaves: Math.max(1, Number(cfg.maxLeaves || 3)),
+      maxAwaySec: Math.max(10, Number(cfg.maxAwaySec || 45)),
+      startWallMs: Date.now(),
+      startPerfMs: performance.now(),
+      nonce: Math.random().toString(36).slice(2, 10),
+      leaveCount: 0,
+      briefLeaveCount: 0,
+      shortLeaveCount: 0,
+      heavyLeaveCount: 0,
+      totalAwaySec: 0,
+      blurCount: 0,
+      splitScreenCount: 0,
+      fullscreenExitCount: 0,
+      devtoolsCount: 0,
+      copyCount: 0,
+      screenshotCount: 0,
+      multiTabCount: 0,
+      clockTamperCount: 0,
+      varTamperCount: 0,
+      lookupSuspectCount: 0,
+      awayStartMs: null,
+      awayType: "",
+      awayQId: null,
+      awayQNum: null,
+      lastReturnInfo: null, // { atMs, qId, qNum, awaySec, eventIdx }
+      quickReturnHits: {},  // qId -> { awaySec, reactSec, eventIdx }
+      events: [],
+      lastEventAtByType: {},
+      autoSubmitted: false,
+      autoSubmitReason: ""
+    };
+  }
+
+  function getActiveQuestionMeta() {
+    if (!state.activeExam) return { qId: null, qNum: null };
+    const qId = state.activeExam.activeQuestionId || (state.activeExam.questions?.[0]?.id || null);
+    const idx = (state.activeExam.questions || []).findIndex(q => q.id === qId);
+    return { qId, qNum: idx >= 0 ? idx + 1 : null };
+  }
+
+  function getElapsedSecFromVault() {
+    if (!vault) return 0;
+    return Math.max(0, Math.round((performance.now() - vault.startPerfMs) / 1000));
+  }
+
+  function pushVaultEvent(type, label, extra = {}) {
+    if (!vault || !vault.active) return -1;
+    const now = Date.now();
+    const minGap = extra.minGapMs ?? 1200;
+    if (vault.lastEventAtByType[type] && (now - vault.lastEventAtByType[type] < minGap)) {
+      return -1;
+    }
+    vault.lastEventAtByType[type] = now;
+    const qMeta = getActiveQuestionMeta();
+    const ev = {
+      atSec: getElapsedSecFromVault(),
+      type,
+      label,
+      awaySec: Number(extra.awaySec || 0),
+      qId: extra.qId || qMeta.qId || "",
+      qNum: extra.qNum || qMeta.qNum || null,
+      severity: extra.severity || (FLAG_META[type]?.severity || "medium"),
+      detail: extra.detail || ""
+    };
+    if (vault.events.length < 60) {
+      vault.events.push(ev);
+    }
+    updateLiveProctorBadge();
+    return vault.events.length - 1;
+  }
+
+  function computeLiveTrustScore(v) {
+    if (!v) return 100;
+    let score = 100;
+    score -= Math.min(70, (v.devtoolsCount || 0) * 35);
+    score -= (v.varTamperCount || 0) * 45;
+    score -= (v.clockTamperCount || 0) * 40;
+    score -= Math.min(50, (v.multiTabCount || 0) * 25);
+    score -= Math.min(54, (v.lookupSuspectCount || 0) * 18);
+    score -= Math.min(42, (v.heavyLeaveCount || 0) * 14);
+    score -= Math.min(24, (v.shortLeaveCount || 0) * 6);
+    score -= Math.min(10, (v.briefLeaveCount || 0) * 2);
+    score -= Math.min(30, (v.splitScreenCount || 0) * 15);
+    score -= Math.min(20, (v.fullscreenExitCount || 0) * 10);
+    score -= Math.min(36, ((v.copyCount || 0) + (v.screenshotCount || 0)) * 12);
+    return Math.max(0, Math.min(100, Math.round(score)));
+  }
+
+  function getRiskMeta(trustScore) {
+    const t = Number(trustScore ?? 100);
+    if (t >= 90) return { level: "clean",    label: "Nghiêm túc",   emoji: "🟢", cls: "bg-emerald-100 text-emerald-800 border-emerald-300" };
+    if (t >= 70) return { level: "notice",   label: "Lưu ý nhẹ",    emoji: "🟡", cls: "bg-amber-100 text-amber-900 border-amber-300" };
+    if (t >= 45) return { level: "suspect",  label: "Nghi vấn",     emoji: "🟠", cls: "bg-orange-100 text-orange-900 border-orange-300" };
+    return             { level: "critical", label: "Báo động đỏ",  emoji: "🔴", cls: "bg-rose-600 text-white border-rose-700" };
+  }
+
+  function updateLiveProctorBadge() {
+    const badge = document.getElementById("exam-discipline-badge");
+    if (!badge || !vault || !vault.active) return;
+    const tScore = computeLiveTrustScore(vault);
+    const risk = getRiskMeta(tScore);
+    if (state.activeExam) {
+      state.activeExam.tabSwitchCount = vault.leaveCount;
+    }
+    if (tScore >= 90 && vault.leaveCount === 0 && vault.events.length === 0) {
+      badge.className = "px-2.5 py-0.5 rounded-lg bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-extrabold";
+      badge.textContent = vault.strictMode
+        ? `🛡️ Phòng thi nghiêm túc • Tin cậy ${tScore}/100`
+        : `🛡️ Nghiêm túc • Tin cậy ${tScore}/100`;
+    } else {
+      badge.className = `px-2.5 py-0.5 rounded-lg border text-[11px] font-extrabold ${risk.cls}`;
+      badge.textContent = `${risk.emoji} Tin cậy: ${tScore}/100 • Rời ${vault.leaveCount} lần (${vault.totalAwaySec}s)`;
+    }
+  }
+
+  function ensureProctorWarningOverlay() {
+    let el = document.getElementById("proctor-warning-overlay");
+    if (el) return el;
+    el = document.createElement("div");
+    el.id = "proctor-warning-overlay";
+    el.className = "fixed inset-0 z-[9998] hidden bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4";
+    el.innerHTML = `
+      <div class="proctor-overlay-card bg-white rounded-3xl border-4 border-rose-600 shadow-2xl max-w-lg w-full p-6 space-y-4 proctor-pulse-red">
+        <div class="flex items-start gap-3.5">
+          <div class="w-12 h-12 rounded-2xl bg-rose-100 text-rose-700 flex items-center justify-center text-2xl shrink-0">🚨</div>
+          <div>
+            <div class="text-[11px] font-black uppercase tracking-wider text-rose-600">Cảnh báo Giám sát Phòng thi ProMax</div>
+            <h3 id="proctor-warn-title" class="text-lg font-black text-slate-900 mt-0.5">Phát hiện hành vi bất thường!</h3>
+          </div>
+        </div>
+        <div id="proctor-warn-body" class="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-xs sm:text-sm text-rose-950 leading-relaxed space-y-1.5"></div>
+        <div id="proctor-warn-stats" class="grid grid-cols-3 gap-2 text-center text-xs"></div>
+        <div class="flex flex-wrap items-center justify-end gap-2 pt-2">
+          <button type="button" id="proctor-warn-fs-btn" onclick="window._proctorRequestFullscreen()"
+            class="hidden px-4 py-2.5 rounded-xl bg-[#004D40] hover:bg-teal-800 text-white text-xs font-extrabold transition">
+            🖥️ Bật lại Toàn màn hình
+          </button>
+          <button type="button" id="proctor-warn-ok-btn" disabled
+            class="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-slate-400 text-white text-xs sm:text-sm font-extrabold transition">
+            Đợi 4s để xác nhận...
+          </button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(el);
+    return el;
+  }
+
+  function showTier2ProctorWarning(title, reasonText, lockSeconds = 4) {
+    if (!vault || !vault.active) return;
+    const overlay = ensureProctorWarningOverlay();
+    const titleEl = document.getElementById("proctor-warn-title");
+    const bodyEl = document.getElementById("proctor-warn-body");
+    const statsEl = document.getElementById("proctor-warn-stats");
+    const okBtn = document.getElementById("proctor-warn-ok-btn");
+    const fsBtn = document.getElementById("proctor-warn-fs-btn");
+    const tScore = computeLiveTrustScore(vault);
+
+    if (titleEl) titleEl.textContent = title;
+    if (bodyEl) {
+      bodyEl.innerHTML = `
+        <p><strong>Sự kiện vừa ghi nhận:</strong> ${escapeHTML(reasonText)}</p>
+        <p class="text-[11.5px] opacity-90">Nhật ký thời gian thực và câu hỏi đang hiển thị đã được lưu vào Hồ sơ Liêm chính gửi Giáo viên. Vui lòng tập trung làm bài trung thực!</p>
+        ${vault.autoSubmit ? `<p class="text-[11.5px] font-extrabold text-rose-700">⚠️ Chế độ Tự động thu bài đang BẬT: vượt ${vault.maxLeaves} lần rời nặng hoặc ${vault.maxAwaySec}s rời màn hình sẽ tự nộp bài ngay!</p>` : ""}
+      `;
+    }
+    if (statsEl) {
+      statsEl.innerHTML = `
+        <div class="p-2.5 rounded-xl bg-slate-100"><div class="text-[10px] font-bold text-slate-500">Điểm Tin cậy</div><div class="text-base font-black ${tScore >= 70 ? "text-amber-700" : "text-rose-600"}">${tScore}/100</div></div>
+        <div class="p-2.5 rounded-xl bg-slate-100"><div class="text-[10px] font-bold text-slate-500">Số lần rời</div><div class="text-base font-black text-slate-900">${vault.leaveCount}${vault.autoSubmit ? "/" + vault.maxLeaves : ""}</div></div>
+        <div class="p-2.5 rounded-xl bg-slate-100"><div class="text-[10px] font-bold text-slate-500">Tổng giây rời</div><div class="text-base font-black text-rose-700">${vault.totalAwaySec}s${vault.autoSubmit ? "/" + vault.maxAwaySec + "s" : ""}</div></div>
+      `;
+    }
+    if (fsBtn) {
+      const isDesktop = window.screen && window.screen.availWidth >= 1024;
+      fsBtn.classList.toggle("hidden", !(vault.strictMode && isDesktop && !document.fullscreenElement));
+    }
+
+    overlay.classList.remove("hidden");
+    clearInterval(warningLockTimer);
+    let left = Math.max(1, lockSeconds);
+    okBtn.disabled = true;
+    okBtn.textContent = `Xác nhận quay lại (${left}s)...`;
+    okBtn.onclick = () => {
+      overlay.classList.add("hidden");
+      if (vault && vault.strictMode && window.screen && window.screen.availWidth >= 1024 && !document.fullscreenElement) {
+        window._proctorRequestFullscreen();
+      }
+    };
+    warningLockTimer = setInterval(() => {
+      left--;
+      if (left <= 0) {
+        clearInterval(warningLockTimer);
+        okBtn.disabled = false;
+        okBtn.textContent = "Tôi cam kết làm bài nghiêm túc";
+      } else {
+        okBtn.textContent = `Xác nhận quay lại (${left}s)...`;
+      }
+    }, 1000);
+  }
+
+  window._proctorRequestFullscreen = function () {
+    try {
+      const docEl = document.documentElement;
+      if (docEl && docEl.requestFullscreen && !document.fullscreenElement) {
+        docEl.requestFullscreen().catch(() => {});
+      }
+    } catch {}
+  };
+
+  function checkAutoSubmitThreshold() {
+    if (!vault || !vault.active || !vault.autoSubmit || vault.autoSubmitted) return;
+    let reason = "";
+    if (vault.heavyLeaveCount >= vault.maxLeaves) {
+      reason = `Rời màn hình mức nặng ${vault.heavyLeaveCount}/${vault.maxLeaves} lần`;
+    } else if (vault.totalAwaySec >= vault.maxAwaySec) {
+      reason = `Tổng thời gian rời màn hình ${vault.totalAwaySec}s vượt ngưỡng ${vault.maxAwaySec}s`;
+    } else if (vault.devtoolsCount >= 2) {
+      reason = `Phát hiện mở công cụ lập trình (DevTools) ${vault.devtoolsCount} lần`;
+    } else if (vault.varTamperCount >= 1) {
+      reason = "Phát hiện can thiệp trái phép biến phiên làm bài";
+    }
+    if (!reason) return;
+
+    vault.autoSubmitted = true;
+    vault.autoSubmitReason = reason;
+    pushVaultEvent("AUTO_SUBMIT_VIOLATION", "Tự động thu bài do vượt ngưỡng vi phạm", { severity: "critical", detail: reason, minGapMs: 0 });
+    const overlay = document.getElementById("proctor-warning-overlay");
+    if (overlay) overlay.classList.add("hidden");
+    showToast(`🚨 Vượt ngưỡng giám sát (${reason})! Hệ thống tự động thu bài sau 2 giây...`, "error");
+    setTimeout(() => {
+      if (state.activeExam) submitActiveExam();
+    }, 1800);
+  }
+
+  function startAwayTracking(typeLabel) {
+    if (!vault || !vault.active) return;
+    if (vault.awayStartMs) return; // Đang tính 1 lượt rời rồi, tránh đếm kép visibility+blur
+    const qMeta = getActiveQuestionMeta();
+    vault.awayStartMs = Date.now();
+    vault.awayType = typeLabel;
+    vault.awayQId = qMeta.qId;
+    vault.awayQNum = qMeta.qNum;
+  }
+
+  function finishAwayTracking() {
+    if (!vault || !vault.active || !vault.awayStartMs) return;
+    const awaySec = Math.max(1, Math.round((Date.now() - vault.awayStartMs) / 1000));
+    const awayType = vault.awayType || "Rời màn hình";
+    const awayQId = vault.awayQId;
+    const awayQNum = vault.awayQNum;
+    vault.awayStartMs = null;
+
+    vault.leaveCount++;
+    vault.totalAwaySec += awaySec;
+    if (state.activeExam) {
+      state.activeExam.tabSwitchCount = vault.leaveCount;
+      if (typeof saveExamDraft === "function") saveExamDraft();
+    }
+
+    let evType = "LEAVE_BRIEF";
+    if (awaySec >= 8) {
+      evType = "LEAVE_LONG";
+      vault.heavyLeaveCount++;
+    } else if (awaySec >= 3) {
+      evType = "LEAVE_SHORT";
+      vault.shortLeaveCount++;
+    } else {
+      vault.briefLeaveCount++;
+    }
+
+    const qText = awayQNum ? `tại Câu ${awayQNum}` : "";
+    const evIdx = pushVaultEvent(evType, `${awayType} ${awaySec}s ${qText}`.trim(), {
+      awaySec, qId: awayQId, qNum: awayQNum, minGapMs: 500
+    });
+
+    if (awaySec >= 6 && awayQId) {
+      vault.lastReturnInfo = { atMs: Date.now(), qId: awayQId, qNum: awayQNum, awaySec, eventIdx: evIdx };
+    }
+
+    if (awaySec < 3) {
+      showToast(`⚠️ Ghi nhận rời màn hình thoáng qua (${awaySec}s). Tránh chuyển ứng dụng khi đang làm bài nhé!`, "warning");
+    } else {
+      showTier2ProctorWarning(
+        `Phát hiện rời màn hình ${awaySec} giây ${qText}`,
+        `Bạn vừa ${awayType.toLowerCase()} trong ${awaySec} giây${awayQNum ? ` khi đang dừng ở Câu ${awayQNum}` : ""}.`,
+        vault.strictMode ? 4 : 2
+      );
+    }
+    checkAutoSubmitThreshold();
+  }
+
+  function startProctorSession(ex, proctorCfg = null) {
+    stopProctorSession();
+    vault = createFreshVault(ex, proctorCfg);
+    devtoolsConsecutiveTicks = 0;
+
+    document.body.classList.toggle("exam-strict-active", Boolean(vault.strictMode || vault.isAssignment));
+
+    // Khởi tạo kênh khóa đa tab
+    try {
+      if (typeof BroadcastChannel !== "undefined") {
+        broadcastChan = new BroadcastChannel(LOCK_CHANNEL_NAME);
+        broadcastChan.onmessage = (e) => {
+          const msg = e.data || {};
+          if (!vault || !vault.active || msg.tabId === TAB_ID) return;
+          if (msg.type === "EXAM_PING" || msg.type === "TAB_PRESENT") {
+            if (msg.type === "EXAM_PING") {
+              broadcastChan.postMessage({ type: "TAB_PRESENT", tabId: TAB_ID, examCode: vault.examCode });
+            }
+            vault.multiTabCount++;
+            pushVaultEvent("MULTI_TAB", "Phát hiện mở song song tab khác của ứng dụng", { severity: "high", minGapMs: 4000 });
+            showTier2ProctorWarning("Phát hiện mở nhiều tab cùng lúc!", "Vui lòng đóng toàn bộ các tab Vật Lý 12 khác đang mở song song để đảm bảo công bằng phòng thi.", 4);
+            checkAutoSubmitThreshold();
+          }
+        };
+        broadcastChan.postMessage({ type: "EXAM_PING", tabId: TAB_ID, examCode: vault.examCode });
+      }
+    } catch {}
+    try {
+      localStorage.setItem(LOCK_PING_STORAGE, JSON.stringify({ tabId: TAB_ID, at: Date.now(), examCode: vault.examCode }));
+    } catch {}
+
+    // Watchdog 2 giây: kiểm tra đồng hồ kép + can thiệp biến + DevTools dock
+    watchdogTimer = setInterval(() => {
+      if (!vault || !vault.active || !state.activeExam) return;
+
+      // 1. Kiểm tra đồng hồ kép chống đóng băng/tua đồng hồ
+      const wallElapsed = (Date.now() - vault.startWallMs) / 1000;
+      const perfElapsed = (performance.now() - vault.startPerfMs) / 1000;
+      if (Math.abs(wallElapsed - perfElapsed) > 8 && !document.hidden) {
+        vault.clockTamperCount++;
+        vault.startWallMs = Date.now() - perfElapsed * 1000;
+        pushVaultEvent("CLOCK_TAMPER", "Phát hiện sai lệch đồng hồ hệ thống / đóng băng bộ đếm", { severity: "critical", minGapMs: 10000 });
+        checkAutoSubmitThreshold();
+      }
+
+      // 2. Kiểm tra can thiệp biến state.activeExam.tabSwitchCount từ F12 Console
+      if (Number(state.activeExam.tabSwitchCount || 0) < vault.leaveCount) {
+        vault.varTamperCount++;
+        state.activeExam.tabSwitchCount = vault.leaveCount;
+        pushVaultEvent("VAR_TAMPER", "Phát hiện hành vi cố xóa/sửa biến đếm rời trang bằng Console", { severity: "critical", minGapMs: 5000 });
+        showTier2ProctorWarning("Phát hiện can thiệp mã nguồn!", "Hệ thống phát hiện thay đổi bất thường dữ liệu bộ đếm phiên thi. Sự kiện mức Nghiêm trọng đã được ghi lại!", 5);
+        checkAutoSubmitThreshold();
+      }
+
+      // 3. Heuristic phát hiện panel DevTools mở dạng dock trên PC
+      const isDesktop = window.screen && window.screen.availWidth >= 1024;
+      if (isDesktop && !document.hidden) {
+        const wGap = window.outerWidth - window.innerWidth;
+        const hGap = window.outerHeight - window.innerHeight;
+        if (wGap > 210 || hGap > 230) {
+          devtoolsConsecutiveTicks++;
+          if (devtoolsConsecutiveTicks === 2) {
+            vault.devtoolsCount++;
+            pushVaultEvent("DEVTOOLS_OPEN", "Phát hiện mở công cụ kiểm tra phần tử (DevTools)", { severity: "critical", minGapMs: 12000 });
+            showTier2ProctorWarning("Phát hiện mở DevTools (F12)!", "Vui lòng đóng ngay cửa sổ kiểm tra mã nguồn trình duyệt trong suốt quá trình làm bài!", 5);
+            checkAutoSubmitThreshold();
+          }
+        } else {
+          devtoolsConsecutiveTicks = 0;
+        }
+      }
+      updateLiveProctorBadge();
+    }, 2000);
+
+    setTimeout(updateLiveProctorBadge, 120);
+  }
+
+  function stopProctorSession() {
+    clearInterval(watchdogTimer);
+    watchdogTimer = null;
+    clearInterval(warningLockTimer);
+    warningLockTimer = null;
+    document.body.classList.remove("exam-strict-active");
+    const overlay = document.getElementById("proctor-warning-overlay");
+    if (overlay) overlay.classList.add("hidden");
+    if (broadcastChan) {
+      try { broadcastChan.close(); } catch {}
+      broadcastChan = null;
+    }
+    if (document.fullscreenElement) {
+      try { document.exitFullscreen().catch(() => {}); } catch {}
+    }
+    if (vault) vault.active = false;
+  }
+
+  // Các Event Listener toàn cục cho ProctorVault
+  document.addEventListener("visibilitychange", () => {
+    if (!vault || !vault.active || !state.activeExam) return;
+    if (document.hidden) {
+      startAwayTracking("Chuyển tab / ẩn trình duyệt");
+    } else {
+      finishAwayTracking();
+    }
+  });
+
+  window.addEventListener("blur", () => {
+    if (!vault || !vault.active || !state.activeExam || document.hidden) return;
+    vault.blurCount++;
+    startAwayTracking("Chuyển sang cửa sổ / ứng dụng khác");
+  });
+
+  window.addEventListener("focus", () => {
+    if (!vault || !vault.active || !state.activeExam) return;
+    finishAwayTracking();
+  });
+
+  document.addEventListener("fullscreenchange", () => {
+    if (!vault || !vault.active || !vault.strictMode || !state.activeExam) return;
+    if (!document.fullscreenElement && window.screen && window.screen.availWidth >= 1024) {
+      vault.fullscreenExitCount++;
+      pushVaultEvent("EXIT_FULLSCREEN", "Thoát chế độ Toàn màn hình phòng thi", { severity: "medium", minGapMs: 3000 });
+      showTier2ProctorWarning("Bạn vừa thoát Toàn màn hình!", "Đề kiểm tra yêu cầu làm ở chế độ Toàn màn hình. Bấm 'Bật lại Toàn màn hình' để tiếp tục.", 3);
+    }
+  });
+
+  window.addEventListener("resize", () => {
+    if (!vault || !vault.active || !state.activeExam) return;
+    const isDesktop = window.screen && window.screen.availWidth >= 1024;
+    if (isDesktop && window.innerWidth < window.screen.availWidth * 0.62) {
+      vault.splitScreenCount++;
+      pushVaultEvent("SPLIT_SCREEN", `Thu hẹp cửa sổ chia đôi màn hình (${window.innerWidth}px)`, { severity: "high", minGapMs: 8000 });
+      showTier2ProctorWarning("Phát hiện chia đôi màn hình!", "Vui lòng phóng to cửa sổ trình duyệt để làm bài nghiêm túc.", 3);
+      checkAutoSubmitThreshold();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (!vault || !vault.active || !state.activeExam) return;
+    const key = String(e.key || "").toLowerCase();
+    const isDevtoolsKey =
+      e.key === "F12" ||
+      ((e.ctrlKey || e.metaKey) && e.shiftKey && ["i", "j", "c"].includes(key)) ||
+      ((e.ctrlKey || e.metaKey) && key === "u");
+
+    if (isDevtoolsKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      vault.devtoolsCount++;
+      pushVaultEvent("DEVTOOLS_KEY", `Bấm tổ hợp phím mở mã nguồn/DevTools (${e.key})`, { severity: "critical", minGapMs: 2500 });
+      showTier2ProctorWarning("Chặn thao tác bẻ khóa / mở mã nguồn!", "Tổ hợp phím mở DevTools bị nghiêm cấm trong lúc làm bài thi và đã được báo cáo về Giáo viên.", 5);
+      checkAutoSubmitThreshold();
+      return;
+    }
+
+    if (e.key === "PrintScreen") {
+      vault.screenshotCount++;
+      pushVaultEvent("SCREENSHOT_KEY", "Nhấn phím chụp màn hình (PrintScreen)", { severity: "medium", minGapMs: 3000 });
+      showTier2ProctorWarning("Phát hiện chụp màn hình đề thi!", "Thao tác chụp màn hình đã được ghi nhận vào Hồ sơ Liêm chính.", 3);
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && (key === "c" || key === "x")) {
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+      if (tag !== "input" && tag !== "textarea") {
+        e.preventDefault();
+        vault.copyCount++;
+        pushVaultEvent("COPY_ATTEMPT", "Cố sao chép nội dung câu hỏi (Ctrl+C)", { severity: "medium", minGapMs: 2000 });
+        showToast("🚫 Đã chặn sao chép đề thi & ghi nhận vào nhật ký giám sát!", "error");
+      }
+    }
+  }, true);
+
+  ["copy", "cut", "contextmenu", "dragstart"].forEach(evName => {
+    document.addEventListener(evName, (e) => {
+      if (!vault || !vault.active || !state.activeExam) return;
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+      if ((evName === "copy" || evName === "cut") && (tag === "input" || tag === "textarea")) return;
+      if (evName === "contextmenu" && !vault.strictMode && !vault.isAssignment) return;
+      e.preventDefault();
+      if (evName === "copy" || evName === "cut") {
+        vault.copyCount++;
+        pushVaultEvent("COPY_ATTEMPT", "Cố sao chép đề bài", { severity: "medium", minGapMs: 2500 });
+        showToast("🚫 Không được sao chép đề bài trong khi thi!", "error");
+      }
+    }, true);
+  });
+
+  // Storage fallback cho phát hiện mở nhiều tab trên trình duyệt không hỗ trợ BroadcastChannel
+  window.addEventListener("storage", (e) => {
+    if (e.key !== LOCK_PING_STORAGE || !e.newValue) return;
+    if (!vault || !vault.active || !state.activeExam) return;
+    try {
+      const data = JSON.parse(e.newValue);
+      if (data && data.tabId && data.tabId !== TAB_ID) {
+        vault.multiTabCount++;
+        pushVaultEvent("MULTI_TAB", "Phát hiện tab phụ truy cập hệ thống cùng lúc", { severity: "high", minGapMs: 4000 });
+        showTier2ProctorWarning("Phát hiện mở song song tab khác!", "Vui lòng chỉ giữ duy nhất 1 tab đang làm bài thi.", 4);
+      }
+    } catch {}
+  });
+
+  // Tương quan quay lại → trả lời ngay (Lookup Correlation Hook)
+  function checkQuickAnswerAfterReturn(qId) {
+    if (!vault || !vault.active || !vault.lastReturnInfo) return;
+    const info = vault.lastReturnInfo;
+    const reactSec = (Date.now() - info.atMs) / 1000;
+    if (reactSec <= 7 && info.qId === qId) {
+      vault.quickReturnHits[qId] = {
+        awaySec: info.awaySec,
+        reactSec: Math.max(1, Math.round(reactSec)),
+        eventIdx: info.eventIdx
+      };
+      vault.lastReturnInfo = null;
+    }
+  }
+
+  ["onSelectExamMCQ", "onSelectExamTF", "onInputExamShort"].forEach(fnName => {
+    const orig = window[fnName];
+    if (typeof orig === "function") {
+      window[fnName] = function (qId) {
+        checkQuickAnswerAfterReturn(qId);
+        return orig.apply(this, arguments);
+      };
+    }
+  });
+
+  /* =========================================================================
+     5. ĐỘNG CƠ PHÂN TÍCH TỐC ĐỘ – HACK ĐÁP ÁN & KÝ TOÀN VẸN SHA-256
+  ========================================================================= */
+  async function computeIntegritySignature(sub, integ) {
+    const raw = [
+      "VL12SIG3",
+      sub.examCode || "",
+      sub.studentKey || "",
+      Number(sub.score10 || 0).toFixed(2),
+      Number(sub.timeSpentSec || 0),
+      integ.leaveCount,
+      integ.totalAwaySec,
+      integ.devtoolsCount,
+      integ.copyCount,
+      integ.clockTampered ? 1 : 0,
+      integ.nonce || "retro"
+    ].join("|");
+    try {
+      if (window.crypto && window.crypto.subtle) {
+        const buf = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw));
+        return "sha256:" + Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 16);
+      }
+    } catch {}
+    let h = 2166136261;
+    for (let i = 0; i < raw.length; i++) { h ^= raw.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return "fnv:" + (h >>> 0).toString(16).padStart(8, "0");
+  }
+
+  function analyzeSpeedAndBankForSubmission(sub, liveVault = null) {
+    const details = Array.isArray(sub.details) ? sub.details : [];
+    const qCount = Math.max(1, details.length);
+    const timeSpentSec = Math.max(1, Number(sub.timeSpentSec || 1));
+    const expectedSec = Math.max(
+      qCount * 35,
+      Number(sub.totalExpectedSec || 0) || details.reduce((acc, d) => acc + Number(d.expectedSec || 60), 0)
+    );
+    const speedRatio = Number((timeSpentSec / expectedSec).toFixed(2));
+    const avgSecPerQ = Number((timeSpentSec / qCount).toFixed(1));
+    const answeredCount = details.filter(d => d.studentText && d.studentText !== "(Bỏ trống)").length;
+    const answeredRatio = Number((answeredCount / qCount).toFixed(2));
+
+    // Đếm chuỗi câu khó/vận dụng trả lời đúng siêu tốc
+    let fastCorrectStreak = 0;
+    let maxFastStreak = 0;
+    let fastHardCorrect = 0;
+    details.forEach(d => {
+      const t = Number(d.timeSpentSec || 0);
+      const isNonTrivial = d.type === "tf" || d.type === "short" || String(d.level || "").includes("Vận dụng") || String(d.level || "") === "Hiểu";
+      if (d.isCorrect && t > 0 && t <= 7 && isNonTrivial) {
+        fastCorrectStreak++;
+        if (fastCorrectStreak > maxFastStreak) maxFastStreak = fastCorrectStreak;
+        if (d.type !== "mcq" || String(d.level || "").includes("Vận dụng")) fastHardCorrect++;
+      } else {
+        fastCorrectStreak = 0;
+      }
+    });
+
+    // So sánh đột biến điểm với lịch sử trước đó của chính học sinh
+    const sKey = sub.studentKey || (typeof normalizeStudentKey === "function" ? normalizeStudentKey(sub.className, sub.studentName) : "");
+    const prevSubs = (state.submissions || []).filter(s =>
+      s && s.id !== sub.id && (s.studentKey || normalizeStudentKey(s.className, s.studentName)) === sKey
+    );
+    const prevAvg = prevSubs.length >= 2
+      ? prevSubs.reduce((a, s) => a + Number(s.score10 || 0), 0) / prevSubs.length
+      : null;
+    const score10 = Number(sub.score10 || 0);
+    const scoreJump = prevAvg !== null ? Number((score10 - prevAvg).toFixed(2)) : 0;
+
+    // Tách biệt rõ Hack/biết trước đáp án vs Khoanh bừa
+    const isSpeedHackSuspect =
+      (score10 >= 8.0 && qCount >= 5 && (speedRatio < 0.25 || maxFastStreak >= 4 || fastHardCorrect >= 3)) ||
+      (score10 >= 8.5 && qCount >= 6 && prevAvg !== null && scoreJump >= 3.5 && speedRatio < 0.35);
+
+    const isRushedGuessing = !isSpeedHackSuspect && score10 < 4.5 && qCount >= 4 && (speedRatio < 0.25 || answeredRatio < 0.40);
+
+    // Tương quan tra cứu đáp án (chỉ khi có liveVault)
+    if (liveVault && liveVault.quickReturnHits) {
+      details.forEach((d, idx) => {
+        const hit = liveVault.quickReturnHits[d.questionId];
+        if (hit && d.isCorrect) {
+          liveVault.lookupSuspectCount++;
+          const ev = liveVault.events[hit.eventIdx];
+          if (ev) {
+            ev.type = "LOOKUP_SUSPECT";
+            ev.severity = "high";
+            ev.label = `Rời ${hit.awaySec}s tại Câu ${idx + 1} → Quay lại chọn ĐÚNG sau ${hit.reactSec}s`;
+          } else {
+            liveVault.events.push({
+              atSec: timeSpentSec,
+              type: "LOOKUP_SUSPECT",
+              label: `Rời ${hit.awaySec}s tại Câu ${idx + 1} → Quay lại chọn ĐÚNG sau ${hit.reactSec}s`,
+              awaySec: hit.awaySec,
+              qId: d.questionId,
+              qNum: idx + 1,
+              severity: "high"
+            });
+          }
+        }
+      });
+    }
+
+    const bankStats = liveVault ? getBankCoverageMetrics() : null;
+    const isBankHarvest = Boolean(
+      bankStats && (
+        bankStats.burstExams15m >= 4 ||
+        bankStats.quickRevealCount >= 3 ||
+        (bankStats.bankCoveragePct >= 80 && speedRatio < 0.30 && !sub.assignmentId)
+      )
+    );
+    const isBankMaster = Boolean(
+      bankStats && !isBankHarvest && bankStats.bankCoveragePct >= 85 && speedRatio >= 0.45
+    );
+
+    // Tổng hợp điểm tin cậy và mảng cờ
+    const flags = [];
+    let trustScore = liveVault ? computeLiveTrustScore(liveVault) : Math.max(25, 100 - Number(sub.tabSwitchCount || 0) * 10);
+
+    if (liveVault) {
+      if (liveVault.devtoolsCount > 0) flags.push("DEVTOOLS_OPEN");
+      if (liveVault.varTamperCount > 0) flags.push("VAR_TAMPER");
+      if (liveVault.clockTamperCount > 0) flags.push("CLOCK_TAMPER");
+      if (liveVault.autoSubmitted) flags.push("AUTO_SUBMIT_VIOLATION");
+      if (liveVault.lookupSuspectCount > 0) flags.push("LOOKUP_SUSPECT");
+      if (liveVault.multiTabCount > 0) flags.push("MULTI_TAB");
+      if (liveVault.heavyLeaveCount > 0) flags.push("LEAVE_LONG");
+      else if (liveVault.shortLeaveCount > 0) flags.push("LEAVE_SHORT");
+      else if (liveVault.briefLeaveCount > 0) flags.push("LEAVE_BRIEF");
+      if (liveVault.splitScreenCount > 0) flags.push("SPLIT_SCREEN");
+      if (liveVault.copyCount > 0) flags.push("COPY_ATTEMPT");
+      if (liveVault.screenshotCount > 0) flags.push("SCREENSHOT_KEY");
+      if (liveVault.fullscreenExitCount > 0) flags.push("EXIT_FULLSCREEN");
+    } else if (Number(sub.tabSwitchCount || 0) > 0) {
+      flags.push(Number(sub.tabSwitchCount) >= 3 ? "LEAVE_LONG" : "LEAVE_SHORT");
+    }
+
+    if (isSpeedHackSuspect) {
+      flags.push("SPEED_HACK_SUSPECT");
+      trustScore -= 30;
+    } else if (isRushedGuessing) {
+      flags.push("RUSHED_GUESSING");
+      trustScore -= 8;
+    }
+    if (isBankHarvest) {
+      flags.push("BANK_HARVEST_SUSPECT");
+      trustScore -= 20;
+    } else if (isBankMaster) {
+      flags.push("BANK_MASTER_100");
+    }
+
+    trustScore = Math.max(0, Math.min(100, Math.round(trustScore)));
+    const risk = getRiskMeta(trustScore);
+
+    return {
+      version: 3,
+      trustScore,
+      riskLevel: risk.level,
+      flags: [...new Set(flags)],
+      strictMode: Boolean(liveVault?.strictMode),
+      leaveCount: liveVault ? liveVault.leaveCount : Number(sub.tabSwitchCount || 0),
+      heavyLeaveCount: liveVault ? liveVault.heavyLeaveCount : 0,
+      totalAwaySec: liveVault ? liveVault.totalAwaySec : 0,
+      devtoolsCount: liveVault ? liveVault.devtoolsCount : 0,
+      copyCount: liveVault ? (liveVault.copyCount + liveVault.screenshotCount) : 0,
+      splitScreenCount: liveVault ? liveVault.splitScreenCount : 0,
+      multiTabCount: liveVault ? liveVault.multiTabCount : 0,
+      lookupSuspectCount: liveVault ? liveVault.lookupSuspectCount : 0,
+      clockTampered: Boolean(liveVault && liveVault.clockTamperCount > 0),
+      varTampered: Boolean(liveVault && liveVault.varTamperCount > 0),
+      autoSubmitted: Boolean(liveVault && liveVault.autoSubmitted),
+      autoSubmitReason: liveVault?.autoSubmitReason || "",
+      speedRatio,
+      avgSecPerQ,
+      answeredRatio,
+      fastCorrectStreak: maxFastStreak,
+      scoreJump,
+      bankCoveragePct: bankStats ? bankStats.bankCoveragePct : null,
+      bankSeenCount: bankStats ? bankStats.seenCount : null,
+      bankTotalCount: bankStats ? bankStats.totalBank : null,
+      burstExams15m: bankStats ? bankStats.burstExams15m : 0,
+      quickRevealCount: bankStats ? bankStats.quickRevealCount : 0,
+      nonce: liveVault?.nonce || "retro",
+      events: liveVault ? liveVault.events.slice(0, 60) : []
+    };
+  }
+
+  window.getSubmissionIntegrity = function (sub) {
+    if (!sub) return analyzeSpeedAndBankForSubmission({}, null);
+    if (sub.integrity && typeof sub.integrity.trustScore === "number") {
+      return sub.integrity;
+    }
+    return analyzeSpeedAndBankForSubmission(sub, null);
+  };
+
+  /* =========================================================================
+     6. HOOK KHỞI CHẠY THI, HỦY THI, NỘP BÀI & KHÓA LỜI GIẢI KHI NỘP TRẮNG
+  ========================================================================= */
+  const _origGenerateExamV3 = window.generateAndStartExam;
+  if (typeof _origGenerateExamV3 === "function") {
+    window.generateAndStartExam = function (resumeDraft = false) {
+      if (!resumeDraft) {
+        const audit = loadBankAudit();
+        const now = Date.now();
+        const recent5m = audit.starts.filter(ts => now - ts <= 5 * 60 * 1000).length;
+        const secSinceLast = Math.round((now - (audit.lastGenAt || 0)) / 1000);
+        if (recent5m >= 3 && secSinceLast < 45) {
+          showToast(`⏳ Chống spam sinh đề: bạn vừa tạo ${recent5m} đề trong 5 phút. Vui lòng chờ ${45 - secSinceLast} giây rồi tạo đề mới nhé!`, "warning");
+          return;
+        }
+      }
+      const res = _origGenerateExamV3.apply(this, arguments);
+      if (state.activeExam) {
+        if (!resumeDraft) recordSelfExamStart();
+        startProctorSession(state.activeExam, {
+          strictMode: false,
+          autoSubmit: false,
+          maxLeaves: 99,
+          maxAwaySec: 9999
+        });
+      }
+      return res;
+    };
+  }
+
+  const _origStartAsgV3 = window.startAssignedExam;
+  if (typeof _origStartAsgV3 === "function") {
+    window.startAssignedExam = async function (asgId, pinVerified = false) {
+      const asg = (state.assignments || []).find(a => a.id === asgId);
+      const pCfg = (asg && asg.proctor) ? asg.proctor : {
+        strictMode: Boolean(asg && asg.hideAnswersUntilClose),
+        autoSubmit: false,
+        maxLeaves: 3,
+        maxAwaySec: 45
+      };
+      const res = await _origStartAsgV3.apply(this, arguments);
+      if (state.activeExam && state.activeExam.assignmentId === asgId) {
+        if (pCfg.strictMode && window.screen && window.screen.availWidth >= 1024) {
+          window._proctorRequestFullscreen();
+        }
+        startProctorSession(state.activeExam, pCfg);
+      }
+      return res;
+    };
+  }
+
+  const _origDoCancelV3 = window.doCancelExam;
+  if (typeof _origDoCancelV3 === "function") {
+    window.doCancelExam = function () {
+      stopProctorSession();
+      vault = null;
+      return _origDoCancelV3.apply(this, arguments);
+    };
+  }
+
+  const _origPersistSubV3 = window.persistSubmissionToStore;
+  if (typeof _origPersistSubV3 === "function") {
+    window.persistSubmissionToStore = async function (submission) {
+      if (submission) {
+        if (vault && vault.awayStartMs) finishAwayTracking();
+        const integ = analyzeSpeedAndBankForSubmission(submission, vault);
+        integ.integritySig = await computeIntegritySignature(submission, integ);
+        submission.integrity = integ;
+        submission.tabSwitchCount = integ.leaveCount;
+
+        // Ghi nhận hành vi nộp siêu nhanh/nộp trắng ở tự luyện để chống cày kho
+        if (!submission.assignmentId && (integ.answeredRatio < 0.40 || (integ.avgSecPerQ < 6 && Number(submission.score10 || 0) < 5.0))) {
+          const audit = loadBankAudit();
+          audit.quickSubmits = (audit.quickSubmits || 0) + 1;
+          saveBankAudit(audit);
+          submission.integrity.solutionLockedAntiHarvest = true;
+        }
+      }
+      stopProctorSession();
+      vault = null;
+      return await _origPersistSubV3.apply(this, arguments);
+    };
+  }
+
+  // Khóa lời giải chi tiết nếu HS nộp trắng / nộp siêu nhanh để rút ruột kho
+  const _origRenderReviewV3 = window.renderExamReviewView;
+  if (typeof _origRenderReviewV3 === "function") {
+    window.renderExamReviewView = function () {
+      const sub = state.examReview?.submission;
+      const html = _origRenderReviewV3.apply(this, arguments);
+      if (sub && !sub.assignmentId && sub.integrity && sub.integrity.solutionLockedAntiHarvest) {
+        const marker = '<h3 class="text-lg font-extrabold text-slate-900">Chi tiết chấm điểm &amp; Lời giải từng bước</h3>';
+        const idx = html.indexOf(marker);
+        if (idx !== -1) {
+          return html.slice(0, idx) + `
+            <div class="bg-white rounded-2xl border-2 border-amber-400 p-6 text-center space-y-3 shadow-sm">
+              <div class="w-12 h-12 rounded-2xl bg-amber-100 text-amber-700 mx-auto flex items-center justify-center text-2xl">🛡️</div>
+              <h3 class="text-base sm:text-lg font-black text-slate-900">Tạm khóa Lời giải chi tiết (Chế độ Học thực chất)</h3>
+              <p class="text-xs sm:text-sm text-slate-600 max-w-xl mx-auto leading-relaxed">
+                Hệ thống nhận thấy bạn vừa nộp bài khi mới trả lời <strong>${Math.round((sub.integrity.answeredRatio || 0) * 100)}%</strong> số câu hoặc làm quá nhanh (${sub.integrity.avgSecPerQ} giây/câu).
+                Để việc tự luyện thực sự hiệu quả, hãy làm nghiêm túc tối thiểu <strong>40% câu hỏi</strong> và dành thời gian suy nghĩ để mở khóa trọn vẹn lời giải từng bước nhé!
+              </p>
+              <button type="button" onclick="state.examReview = null; renderApp();"
+                class="px-5 py-2.5 rounded-xl bg-[#004D40] hover:bg-teal-800 text-white text-xs sm:text-sm font-extrabold transition">
+                🚀 Làm lại đề mới nghiêm túc
+              </button>
+            </div>
+          </div>`;
+        }
+      }
+      return html;
+    };
+  }
+
+  /* =========================================================================
+     7. PHÁT HIỆN CÙNG LÚC LÀM NHANH & TRÙNG MẪU ĐÁP ÁN (COLLUSION DETECTOR)
+  ========================================================================= */
+  function detectCollusionClusters(subs) {
+    const valid = (subs || []).filter(Boolean);
+    const fastBursts = [];
+    const clonePairs = [];
+
+    // 7A. Nhóm theo đề giao / phạm vi -> tìm cụm nộp sát giờ (<=120s) + điểm >=8 + siêu tốc (<35%)
+    const byBucket = new Map();
+    valid.forEach(s => {
+      const k = s.assignmentId ? `ASG:${s.assignmentId}` : `SCP:${s.scopeLabel || ""}`;
+      if (!byBucket.has(k)) byBucket.set(k, []);
+      byBucket.get(k).push(s);
+    });
+
+    byBucket.forEach((list, bucketKey) => {
+      const fastHigh = list
+        .map(s => ({ s, integ: window.getSubmissionIntegrity(s), ts: new Date(s.submittedAt || 0).getTime() }))
+        .filter(x => Number(x.s.score10 || 0) >= 8.0 && x.integ.speedRatio <= 0.35 && (x.s.details || []).length >= 5)
+        .sort((a, b) => a.ts - b.ts);
+
+      let cluster = [];
+      for (let i = 0; i < fastHigh.length; i++) {
+        if (cluster.length === 0) {
+          cluster.push(fastHigh[i]);
+        } else if ((fastHigh[i].ts - cluster[cluster.length - 1].ts) <= 120 * 1000) {
+          cluster.push(fastHigh[i]);
+        } else {
+          if (new Set(cluster.map(c => c.s.studentKey || c.s.studentName)).size >= 2) {
+            fastBursts.push({ title: cluster[0].s.assignmentTitle || cluster[0].s.scopeLabel, members: [...cluster] });
+          }
+          cluster = [fastHigh[i]];
+        }
+      }
+      if (new Set(cluster.map(c => c.s.studentKey || c.s.studentName)).size >= 2) {
+        fastBursts.push({ title: cluster[0].s.assignmentTitle || cluster[0].s.scopeLabel, members: [...cluster] });
+      }
+
+      // 7B. Cặp học sinh trùng >=85% mẫu đáp án trên cùng đề giao trong vòng 10 phút
+      if (bucketKey.startsWith("ASG:") && list.length >= 2 && list.length <= 120) {
+        const sorted = [...list].sort((a, b) => new Date(a.submittedAt || 0) - new Date(b.submittedAt || 0));
+        for (let i = 0; i < sorted.length; i++) {
+          const a = sorted[i];
+          const aKey = a.studentKey || normalizeStudentKey(a.className, a.studentName);
+          const aMap = new Map((a.details || []).map(d => [d.questionId, d]));
+          const aTs = new Date(a.submittedAt || 0).getTime();
+          const aInteg = window.getSubmissionIntegrity(a);
+
+          for (let j = i + 1; j < sorted.length; j++) {
+            const b = sorted[j];
+            const bTs = new Date(b.submittedAt || 0).getTime();
+            if (bTs - aTs > 10 * 60 * 1000) break;
+            const bKey = b.studentKey || normalizeStudentKey(b.className, b.studentName);
+            if (aKey === bKey) continue;
+
+            let overlap = 0, exactMatch = 0, sharedWrong = 0;
+            (b.details || []).forEach(bd => {
+              const ad = aMap.get(bd.questionId);
+              if (!ad) return;
+              overlap++;
+              const aAns = ad.type === "mcq" ? String(ad.selectedOrigIdx ?? ad.studentText) : String(ad.studentText || "");
+              const bAns = bd.type === "mcq" ? String(bd.selectedOrigIdx ?? bd.studentText) : String(bd.studentText || "");
+              if (aAns && aAns === bAns) {
+                exactMatch++;
+                if (!ad.isCorrect && !bd.isCorrect) sharedWrong++;
+              }
+            });
+            if (overlap >= 6) {
+              const simPct = Math.round((exactMatch / overlap) * 100);
+              const bInteg = window.getSubmissionIntegrity(b);
+              if (simPct >= 85 && (sharedWrong >= 2 || (aInteg.speedRatio < 0.45 && bInteg.speedRatio < 0.45))) {
+                clonePairs.push({
+                  title: a.assignmentTitle || a.scopeLabel,
+                  subA: a,
+                  subB: b,
+                  simPct,
+                  sharedWrong,
+                  gapSec: Math.round((bTs - aTs) / 1000)
+                });
+              }
+            }
+          }
+        }
+      }
+    });
+
+    return { fastBursts, clonePairs };
+  }
+
+  /* =========================================================================
+     8. TRUNG TÂM GIÁM SÁT LIÊM CHÍNH PROMAX (4 TAB CHO GIÁO VIÊN)
+  ========================================================================= */
+  const integrityUI = { tab: "alerts" }; // "alerts" | "collusion" | "bank" | "rules"
+
+  function renderFlagBadgesHtml(flags, maxShow = 4) {
+    if (!Array.isArray(flags) || flags.length === 0) return "";
+    return flags.slice(0, maxShow).map(f => {
+      const m = FLAG_META[f] || { label: f, cls: "bg-slate-200 text-slate-800" };
+      return `<span class="px-1.5 py-0.5 rounded text-[10px] font-extrabold ${m.cls}">${escapeHTML(m.label)}</span>`;
+    }).join(" ");
+  }
+
+  window.openIntegrityCommandCenterModal = function (tabName = null) {
+    if (tabName) integrityUI.tab = tabName;
+    const subs = typeof getFilteredMonitorSubmissions === "function" ? getFilteredMonitorSubmissions() : [];
+    const enriched = subs.map(s => ({ s, integ: window.getSubmissionIntegrity(s) }));
+    const criticalList = enriched.filter(x => x.integ.trustScore < 45);
+    const suspectList = enriched.filter(x => x.integ.trustScore >= 45 && x.integ.trustScore < 70);
+    const flaggedAll = enriched
+      .filter(x => x.integ.trustScore < 85 || (x.integ.flags || []).some(f => f !== "BANK_MASTER_100" && f !== "LEAVE_BRIEF"))
+      .sort((a, b) => a.integ.trustScore - b.integ.trustScore);
+    const collusion = detectCollusionClusters(subs);
+
+    // Thống kê mức độ phủ kho & cày kho theo từng học sinh
+    const bankByStu = new Map();
+    const totalBank = Math.max(1, (state.questionBank || []).length);
+    subs.forEach(s => {
+      const k = s.studentKey || normalizeStudentKey(s.className, s.studentName);
+      if (!bankByStu.has(k)) {
+        bankByStu.set(k, {
+          studentName: s.studentName,
+          className: s.className,
+          uniqueQIds: new Set(),
+          attempts: 0,
+          maxBurst: 0,
+          maxQuickReveal: 0,
+          maxClientCovPct: 0,
+          minSpeedRatio: 99,
+          avgScoreSum: 0,
+          harvestFlag: false
+        });
+      }
+      const st = bankByStu.get(k);
+      st.attempts++;
+      st.avgScoreSum += Number(s.score10 || 0);
+      (s.details || []).forEach(d => { if (d && d.questionId) st.uniqueQIds.add(d.questionId); });
+      const ig = window.getSubmissionIntegrity(s);
+      if ((ig.burstExams15m || 0) > st.maxBurst) st.maxBurst = ig.burstExams15m;
+      if ((ig.quickRevealCount || 0) > st.maxQuickReveal) st.maxQuickReveal = ig.quickRevealCount;
+      if ((ig.bankCoveragePct || 0) > st.maxClientCovPct) st.maxClientCovPct = ig.bankCoveragePct;
+      if (ig.speedRatio < st.minSpeedRatio) st.minSpeedRatio = ig.speedRatio;
+      if ((ig.flags || []).includes("BANK_HARVEST_SUSPECT")) st.harvestFlag = true;
+    });
+    const bankRows = [...bankByStu.values()].map(st => {
+      const serverCov = Math.min(100, Math.round((st.uniqueQIds.size / totalBank) * 100));
+      const covPct = Math.max(serverCov, st.maxClientCovPct);
+      const isSuspect = st.harvestFlag || st.maxBurst >= 4 || st.maxQuickReveal >= 3 || (covPct >= 80 && st.minSpeedRatio < 0.30);
+      return { ...st, covPct, avgScore: (st.avgScoreSum / st.attempts).toFixed(2), isSuspect };
+    }).sort((a, b) => (b.isSuspect ? 1 : 0) - (a.isSuspect ? 1 : 0) || b.covPct - a.covPct);
+
+    const isLockedAll = Boolean(state.appSettings?.lockPracticeTab);
+    let bodyContent = "";
+
+    if (integrityUI.tab === "alerts") {
+      bodyContent = `
+        <div class="space-y-4">
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center text-xs">
+            <div class="p-3 rounded-xl bg-rose-50 border border-rose-200"><div class="font-bold text-rose-700">🔴 Báo động đỏ (&lt;45đ)</div><div class="text-2xl font-black text-rose-700 mt-0.5">${criticalList.length}</div></div>
+            <div class="p-3 rounded-xl bg-orange-50 border border-orange-200"><div class="font-bold text-orange-800">🟠 Nghi vấn (45–69đ)</div><div class="text-2xl font-black text-orange-700 mt-0.5">${suspectList.length}</div></div>
+            <div class="p-3 rounded-xl bg-purple-50 border border-purple-200"><div class="font-bold text-purple-800">🤝 Cụm trùng / Siêu tốc</div><div class="text-2xl font-black text-purple-800 mt-0.5">${collusion.fastBursts.length + collusion.clonePairs.length}</div></div>
+            <div class="p-3 rounded-xl bg-emerald-50 border border-emerald-200"><div class="font-bold text-emerald-800">🟢 Nghiêm túc (≥90đ)</div><div class="text-2xl font-black text-emerald-700 mt-0.5">${enriched.filter(x => x.integ.trustScore >= 90).length}</div></div>
+          </div>
+
+          <div class="space-y-2 max-h-[44vh] overflow-y-auto pr-1">
+            ${flaggedAll.length === 0 ? `
+              <div class="p-8 rounded-2xl bg-emerald-50 border border-emerald-200 text-center text-xs font-bold text-emerald-800">
+                🎉 Tuyệt vời! Chưa phát hiện bài làm nào có dấu hiệu gian lận hoặc bất thường trong phạm vi đang lọc.
+              </div>
+            ` : flaggedAll.map(({ s, integ }) => {
+              const risk = getRiskMeta(integ.trustScore);
+              return `
+                <div class="p-3.5 rounded-2xl border-2 ${integ.trustScore < 45 ? "border-rose-300 bg-rose-50/40" : "border-amber-200 bg-white"} flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div class="space-y-1 min-w-0 flex-1">
+                    <div class="flex items-center gap-1.5 flex-wrap">
+                      <span class="px-2 py-0.5 rounded-full font-black border ${risk.cls}">${risk.emoji} Tin cậy: ${integ.trustScore}/100</span>
+                      <span class="font-extrabold text-slate-900 text-sm">${escapeHTML(s.studentName)}</span>
+                      <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-extrabold">${escapeHTML(s.className)}</span>
+                      <span class="font-mono font-bold text-slate-600">${escapeHTML(s.examCode)}</span>
+                      <span class="font-black text-teal-800">${Number(s.score10).toFixed(2)}đ</span>
+                    </div>
+                    <div class="flex flex-wrap gap-1">${renderFlagBadgesHtml(integ.flags, 6)}</div>
+                    <div class="text-[11px] text-slate-500">
+                      ⏱️ ${formatClock(s.timeSpentSec)} (Tốc độ ${Math.round(integ.speedRatio * 100)}% định mức) • Rời: <strong>${integ.leaveCount} lần (${integ.totalAwaySec}s)</strong>
+                      ${integ.devtoolsCount ? ` • <strong class="text-rose-700">DevTools: ${integ.devtoolsCount}</strong>` : ""}
+                      ${integ.copyCount ? ` • <strong class="text-amber-700">Copy/Chụp: ${integ.copyCount}</strong>` : ""}
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <button type="button" onclick="openMonitorReviewModal('${s.id}')"
+                      class="px-3 py-1.5 rounded-xl bg-[#004D40] hover:bg-teal-800 text-white font-extrabold transition">🕵️ Soi Timeline</button>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      `;
+    } else if (integrityUI.tab === "collusion") {
+      bodyContent = `
+        <div class="space-y-4 text-xs">
+          <div class="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 font-semibold">
+            🔍 Thuật toán tự động đối chiếu mốc giờ nộp, tốc độ và mẫu đáp án giữa các học sinh cùng lớp / cùng Đề GV giao để phát hiện <strong>làm nhóm hộ, chia sẻ đáp án hoặc cùng lúc làm siêu tốc</strong>.
+          </div>
+
+          <div class="space-y-2">
+            <div class="font-black text-rose-800 uppercase">⚡ 1. Cụm học sinh Cùng lúc làm siêu tốc &amp; Điểm cao (${collusion.fastBursts.length} cụm)</div>
+            ${collusion.fastBursts.length === 0 ? `<div class="p-4 rounded-xl bg-slate-50 border border-slate-200 text-slate-500">Chưa phát hiện cụm học sinh nào cùng lúc nộp siêu tốc đạt ≥ 8,0đ.</div>` : collusion.fastBursts.map(cl => `
+              <div class="p-3.5 rounded-xl bg-rose-50/60 border border-rose-300 space-y-2">
+                <div class="font-extrabold text-rose-900">Đề: ${escapeHTML(cl.title)} — ${cl.members.length} HS nộp sát nhau (≤ 120s)</div>
+                <div class="flex flex-wrap gap-2">
+                  ${cl.members.map(m => `
+                    <button type="button" onclick="openMonitorReviewModal('${m.s.id}')"
+                      class="px-2.5 py-1.5 rounded-lg bg-white border border-rose-200 hover:border-rose-500 font-bold text-slate-800">
+                      ${escapeHTML(m.s.studentName)} (${escapeHTML(m.s.className)}) • <strong class="text-rose-700">${Number(m.s.score10).toFixed(2)}đ</strong> • ${Math.round(m.integ.speedRatio * 100)}% TG
+                    </button>
+                  `).join("")}
+                </div>
+              </div>
+            `).join("")}
+          </div>
+
+          <div class="space-y-2">
+            <div class="font-black text-purple-900 uppercase">🧬 2. Cặp bài trùng ≥ 85% mẫu đáp án trên cùng Đề GV giao (${collusion.clonePairs.length} cặp)</div>
+            ${collusion.clonePairs.length === 0 ? `<div class="p-4 rounded-xl bg-slate-50 border border-slate-200 text-slate-500">Chưa phát hiện cặp bài trùng mẫu đáp án bất thường.</div>` : collusion.clonePairs.map(cp => `
+              <div class="p-3.5 rounded-xl bg-purple-50/60 border border-purple-300 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="font-extrabold text-purple-950">${escapeHTML(cp.subA.studentName)} (${escapeHTML(cp.subA.className)}) ↔ ${escapeHTML(cp.subB.studentName)} (${escapeHTML(cp.subB.className)})</div>
+                  <div class="text-slate-600 mt-0.5">Đề: ${escapeHTML(cp.title)} • Trùng <strong>${cp.simPct}% đáp án</strong> (trùng <strong>${cp.sharedWrong} câu sai</strong>) • Nộp cách nhau ${cp.gapSec} giây</div>
+                </div>
+                <div class="flex gap-1.5">
+                  <button type="button" onclick="openMonitorReviewModal('${cp.subA.id}')" class="px-2.5 py-1 rounded-lg bg-[#004D40] text-white font-bold">Soi bài 1</button>
+                  <button type="button" onclick="openMonitorReviewModal('${cp.subB.id}')" class="px-2.5 py-1 rounded-lg bg-purple-700 text-white font-bold">Soi bài 2</button>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `;
+    } else if (integrityUI.tab === "bank") {
+      bodyContent = `
+        <div class="space-y-3 text-xs">
+          <div class="p-3.5 rounded-xl bg-teal-50 border border-teal-200 text-teal-950 font-semibold">
+            🧲 Theo dõi học sinh làm phủ toàn bộ Kho câu hỏi (${totalBank} câu) — phân biệt rõ <strong>🌟 Chăm chỉ chinh phục kho</strong> với <strong>🧲 Cày / nộp nhanh rút ruột kho</strong>.
+          </div>
+          <div class="overflow-x-auto max-h-[45vh] border border-slate-200 rounded-xl">
+            <table class="w-full text-left border-collapse">
+              <thead class="sticky top-0 bg-slate-100 text-[10.5px] uppercase text-slate-600">
+                <tr>
+                  <th class="p-2.5">Học sinh &amp; Lớp</th>
+                  <th class="p-2.5 text-center">Độ phủ kho</th>
+                  <th class="p-2.5 text-center">Số đề / Tần suất 15p</th>
+                  <th class="p-2.5 text-center">Nộp nhanh mở giải</th>
+                  <th class="p-2.5 text-center">Phân loại hành vi</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${bankRows.length === 0 ? `<tr><td colspan="5" class="p-6 text-center text-slate-500">Chưa có dữ liệu.</td></tr>` : bankRows.map(r => `
+                  <tr class="${r.isSuspect ? "bg-rose-50/40" : ""}">
+                    <td class="p-2.5"><strong class="text-slate-900">${escapeHTML(r.studentName)}</strong> <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-bold ml-1">${escapeHTML(r.className)}</span></td>
+                    <td class="p-2.5 text-center">
+                      <div class="font-black ${r.covPct >= 85 ? "text-purple-700" : "text-teal-800"}">${r.covPct}% (${r.uniqueQIds.size}/${totalBank})</div>
+                    </td>
+                    <td class="p-2.5 text-center font-bold">${r.attempts} đề ${r.maxBurst >= 3 ? `<span class="text-rose-600">(Max ${r.maxBurst} đề/15p)</span>` : ""}</td>
+                    <td class="p-2.5 text-center font-black ${r.maxQuickReveal >= 2 ? "text-rose-600" : "text-slate-500"}">${r.maxQuickReveal} lần</td>
+                    <td class="p-2.5 text-center">
+                      ${r.isSuspect
+                        ? `<span class="px-2 py-0.5 rounded-full bg-purple-600 text-white font-extrabold">🧲 Nghi vấn cày/rút ruột kho</span>`
+                        : r.covPct >= 85
+                          ? `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-extrabold">🌟 Chăm chỉ chinh phục kho</span>`
+                          : `<span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-bold">Bình thường</span>`}
+                    </td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    } else {
+      bodyContent = `
+        <div class="space-y-3 text-xs">
+          <div class="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2 leading-relaxed">
+            <div class="font-black text-sm text-[#004D40]">⚖️ Thang chấm Điểm Tin cậy (Trust Score 0–100)</div>
+            <p>• <strong>🟢 90–100 (Nghiêm túc):</strong> Làm bài tập trung, không rời màn hình lâu, tốc độ phù hợp năng lực.</p>
+            <p>• <strong>🟡 70–89 (Lưu ý nhẹ):</strong> Có 1–2 lần rời ngắn (&lt;8s, thường do thông báo điện thoại) hoặc khoanh bừa điểm thấp.</p>
+            <p>• <strong>🟠 45–69 (Nghi vấn):</strong> Rời màn hình lâu nhiều lần, chia đôi màn hình, copy đề, mở nhiều tab hoặc rời rồi quay lại chọn đúng tức thì.</p>
+            <p>• <strong>🔴 &lt;45 (Báo động đỏ):</strong> Mở DevTools (F12), can thiệp biến/đồng hồ, nghi vấn hack tốc độ (điểm ≥8,0 với &lt;25% thời gian chuẩn) hoặc bị hệ thống tự thu bài.</p>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" onclick="window.exportIntegrityForensicCSV()"
+              class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold inline-flex items-center gap-1.5 shadow-sm transition">
+              📥 Xuất CSV Hồ sơ Liêm chính đầy đủ
+            </button>
+            <button type="button" onclick="copyRecommendedFirebaseRules()"
+              class="px-4 py-2.5 rounded-xl bg-[#004D40] hover:bg-teal-800 text-white font-extrabold inline-flex items-center gap-1.5 shadow-sm transition">
+              🔐 Copy Firebase Rules ProMax (có app_settings &amp; .validate)
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
+    openModal({
+      title: `<i data-lucide="shield-alert" class="w-5 h-5 text-amber-300"></i> Trung tâm Giám sát Liêm chính ProMax v3`,
+      maxWidthClass: "max-w-5xl",
+      bodyHtml: `
+        <div id="integrity-cc-root" class="space-y-4 text-sm">
+          <!-- Công tắc khóa Luyện tập toàn trường -->
+          <div class="p-3.5 rounded-2xl ${isLockedAll ? "bg-rose-50 border-2 border-rose-400" : "bg-teal-50 border border-teal-200"} flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div>
+              <div class="font-black ${isLockedAll ? "text-rose-900" : "text-[#004D40]"}">
+                ${isLockedAll ? "🔒 ĐANG BẬT: Khóa tab Luyện tập tự do toàn trường (Chế độ Kiểm tra)" : "🔓 Tab Luyện tập tự do đang MỞ (Câu hỏi thuộc Đề GV giao vẫn tự động ẩn)"}
+              </div>
+              <div class="text-slate-600 mt-0.5">Bật công tắc này trong giờ kiểm tra 15p/45p để học sinh không thể vào tab Luyện tập tìm câu hỏi.</div>
+            </div>
+            <button type="button" onclick="window.toggleSchoolPracticeLockdown()"
+              class="px-4 py-2 rounded-xl font-extrabold shadow-sm transition ${isLockedAll ? "bg-emerald-600 hover:bg-emerald-700 text-white" : "bg-rose-600 hover:bg-rose-700 text-white"}">
+              ${isLockedAll ? "🔓 Mở lại tab Luyện tập" : "🔒 Khóa tab Luyện tập ngay"}
+            </button>
+          </div>
+
+          <!-- 4 Tabs -->
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-slate-100 p-1 rounded-xl text-xs font-extrabold">
+            <button type="button" onclick="openIntegrityCommandCenterModal('alerts')" class="py-2 px-2.5 rounded-lg transition ${integrityUI.tab === "alerts" ? "bg-[#004D40] text-white" : "text-slate-600"}">🚨 Báo động (${flaggedAll.length})</button>
+            <button type="button" onclick="openIntegrityCommandCenterModal('collusion')" class="py-2 px-2.5 rounded-lg transition ${integrityUI.tab === "collusion" ? "bg-[#004D40] text-white" : "text-slate-600"}">🤝 Cùng lúc / Trùng (${collusion.fastBursts.length + collusion.clonePairs.length})</button>
+            <button type="button" onclick="openIntegrityCommandCenterModal('bank')" class="py-2 px-2.5 rounded-lg transition ${integrityUI.tab === "bank" ? "bg-[#004D40] text-white" : "text-slate-600"}">🧲 Phủ / Cày kho (${bankRows.filter(r => r.isSuspect).length})</button>
+            <button type="button" onclick="openIntegrityCommandCenterModal('rules')" class="py-2 px-2.5 rounded-lg transition ${integrityUI.tab === "rules" ? "bg-[#004D40] text-white" : "text-slate-600"}">⚙️ Quy chuẩn &amp; CSV</button>
+          </div>
+
+          ${bodyContent}
+        </div>
+      `,
+      footerHtml: `<button type="button" onclick="closeModal()" class="px-5 py-2 rounded-xl text-sm font-bold bg-[#004D40] text-white">Đóng</button>`
+    });
+  };
+
+  window.exportIntegrityForensicCSV = function () {
+    const rows = typeof getFilteredMonitorSubmissions === "function" ? getFilteredMonitorSubmissions() : [];
+    const header = [
+      "Ma_Bai_Nop", "Ma_De", "Ho_Ten", "Lop", "Diem_10", "Thoi_Gian_Giay",
+      "Diem_Tin_Cay", "Muc_Rui_Ro", "So_Lan_Roi", "Tong_Giay_Roi",
+      "DevTools", "Copy_Chup", "Chia_Man_Hinh", "Da_Tab", "Ti_Le_Toc_Do_Pct",
+      "Phu_Kho_Pct", "Tu_Thu_Bai", "Co_Nghi_Van", "Chu_Ky_SHA256"
+    ];
+    const lines = [header.join(",")];
+    rows.forEach(s => {
+      const ig = window.getSubmissionIntegrity(s);
+      const risk = getRiskMeta(ig.trustScore);
+      const line = [
+        s.id, s.examCode, s.studentName, s.className, Number(s.score10 || 0).toFixed(2), Number(s.timeSpentSec || 0),
+        ig.trustScore, risk.label, ig.leaveCount, ig.totalAwaySec,
+        ig.devtoolsCount, ig.copyCount, ig.splitScreenCount, ig.multiTabCount,
+        Math.round((ig.speedRatio || 0) * 100), ig.bankCoveragePct ?? "",
+        ig.autoSubmitted ? "CO" : "KHONG",
+        (ig.flags || []).map(f => FLAG_META[f]?.label || f).join(" | "),
+        ig.integritySig || ""
+      ].map(v => `"${String(v).replace(/"/g, '""')}"`);
+      lines.push(line.join(","));
+    });
+    const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `Ho_So_Liem_Chinh_VL12_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    showToast(`📥 Đã xuất CSV Hồ sơ Liêm chính (${rows.length} bài)!`, "success");
+  };
+
+  /* =========================================================================
+     9. TÍCH HỢP MƯỢT VÀO GIAO DIỆN GIÁO VIÊN (MONITOR, SOI BÀI, GIAO ĐỀ, CSV)
+  ========================================================================= */
+  // 9.1 Nâng cấp cửa sổ "Soi bài" (openMonitorReviewModal) chèn Dòng thời gian Liêm chính
+  const _origOpenMonitorReviewV3 = window.openMonitorReviewModal;
+  if (typeof _origOpenMonitorReviewV3 === "function") {
+    window.openMonitorReviewModal = function (subId) {
+      _origOpenMonitorReviewV3.apply(this, arguments);
+      const sub = (state.submissions || []).find(s => s.id === subId);
+      const body = document.getElementById("modal-body");
+      if (!sub || !body) return;
+      const ig = window.getSubmissionIntegrity(sub);
+      const risk = getRiskMeta(ig.trustScore);
+      const card = document.createElement("div");
+      card.className = `mb-4 p-4 rounded-2xl border-2 ${ig.trustScore < 45 ? "border-rose-400 bg-rose-50/50" : ig.trustScore < 70 ? "border-amber-400 bg-amber-50/40" : "border-teal-200 bg-teal-50/30"} space-y-2.5 text-xs`;
+      card.innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="font-black text-sm text-slate-900 flex items-center gap-2 flex-wrap">
+            <span>🕵️ Hồ sơ Liêm chính ProMax</span>
+            <span class="px-2.5 py-0.5 rounded-full border font-black ${risk.cls}">${risk.emoji} Tin cậy: ${ig.trustScore}/100 (${risk.label})</span>
+            ${ig.integritySig ? `<span class="font-mono text-[10px] text-slate-500">🔑 ${escapeHTML(ig.integritySig)}</span>` : ""}
+          </div>
+          <div class="text-[11px] font-bold text-slate-600">
+            Tốc độ: <strong>${Math.round((ig.speedRatio || 0) * 100)}%</strong> định mức
+            ${ig.bankCoveragePct !== null ? ` • Phủ kho: <strong>${ig.bankCoveragePct}%</strong>` : ""}
+          </div>
+        </div>
+        ${ig.flags && ig.flags.length ? `<div class="flex flex-wrap gap-1">${renderFlagBadgesHtml(ig.flags, 8)}</div>` : `<div class="text-emerald-700 font-bold">✅ Không ghi nhận hành vi bất thường trong phiên thi này.</div>`}
+        ${ig.events && ig.events.length > 0 ? `
+          <details open class="rounded-xl bg-white/90 border border-slate-200 p-2.5">
+            <summary class="cursor-pointer font-extrabold text-slate-700 select-none">📜 Dòng thời gian sự kiện (${ig.events.length} sự kiện)</summary>
+            <div class="mt-2 space-y-1 max-h-40 overflow-y-auto pr-1">
+              ${ig.events.map(ev => `
+                <div class="flex items-start justify-between gap-2 py-1 border-b border-slate-100 last:border-0 text-[11px]">
+                  <div class="flex items-start gap-2">
+                    <span class="font-mono font-black text-teal-800 shrink-0">${formatClock(ev.atSec)}</span>
+                    <span class="${ev.severity === "critical" || ev.severity === "high" ? "font-extrabold text-rose-700" : "text-slate-700"}">${escapeHTML(ev.label)}</span>
+                  </div>
+                  ${ev.qId ? `<span class="font-mono text-[10px] text-slate-400 shrink-0">${escapeHTML(ev.qId)}</span>` : ""}
+                </div>
+              `).join("")}
+            </div>
+          </details>
+        ` : ""}
+      `;
+      const container = body.firstElementChild;
+      if (container) container.insertBefore(card, container.firstChild);
+      if (typeof refreshIcons === "function") refreshIcons();
+    };
+  }
+
+  // 9.2 Nâng cấp exportMonitorCSV kèm 6 cột Liêm chính
+  const _origExportMonitorCSV = window.exportMonitorCSV;
+  window.exportMonitorCSV = function () {
+    const rows = getFilteredMonitorSubmissions();
+    const header = [
+      "Mã bài nộp", "Mã đề", "Mức độ đề", "Họ tên học sinh", "Lớp", "Phạm vi",
+      "Thời gian nộp", "Điểm thô", "Điểm tối đa", "Điểm thang 10",
+      "Điểm Tin Cậy", "Mức Rủi Ro", "Số lần rời", "Tổng giây rời", "Tỉ lệ tốc độ (%)", "Cờ Nghi Vấn",
+      "Nhận xét GV"
+    ];
+    const lines = [header.join(",")];
+    rows.forEach(s => {
+      const diffLbl = s.difficultyLabel || (s.difficulty && DIFFICULTY_PROFILES[s.difficulty] ? DIFFICULTY_PROFILES[s.difficulty].label : "Trung bình");
+      const ig = window.getSubmissionIntegrity(s);
+      const risk = getRiskMeta(ig.trustScore);
+      const line = [
+        s.id, s.examCode, diffLbl, s.studentName, s.className, s.scopeLabel,
+        formatDateTime(s.submittedAt), s.rawScore, s.maxRawScore, s.score10,
+        ig.trustScore, risk.label, ig.leaveCount, ig.totalAwaySec, Math.round((ig.speedRatio || 0) * 100),
+        (ig.flags || []).map(f => FLAG_META[f]?.label || f).join(" | "),
+        s.teacherFeedback || ""
+      ].map(v => `"${String(v).replace(/"/g, '""')}"`);
+      lines.push(line.join(","));
+    });
+    const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `Bang_Diem_LiemChinh_VatLy12_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast("Đã xuất CSV bảng điểm kèm Điểm Tin Cậy & Cờ Liêm chính!", "success");
+  };
+
+  // 9.3 Lưu cấu hình Proctoring khi tạo Đề GV giao (publishNewAssignment)
+  if (state.asgBuilder) {
+    state.asgBuilder.proctorStrict = true;
+    state.asgBuilder.proctorAutoSubmit = false;
+    state.asgBuilder.proctorMaxLeaves = 3;
+    state.asgBuilder.proctorMaxAwaySec = 45;
+  }
+
+  const _origPublishAsgV3 = window.publishNewAssignment;
+  if (typeof _origPublishAsgV3 === "function") {
+    window.publishNewAssignment = async function () {
+      const beforeId = state.assignments?.[0]?.id || "";
+      const res = await _origPublishAsgV3.apply(this, arguments);
+      const newest = state.assignments?.[0];
+      if (newest && newest.id !== beforeId) {
+        newest.proctor = {
+          strictMode: Boolean(state.asgBuilder.proctorStrict),
+          autoSubmit: Boolean(state.asgBuilder.proctorAutoSubmit),
+          maxLeaves: Math.max(1, Number(state.asgBuilder.proctorMaxLeaves || 3)),
+          maxAwaySec: Math.max(10, Number(state.asgBuilder.proctorMaxAwaySec || 45))
+        };
+        if (typeof window.saveLocalAssignments === "function") window.saveLocalAssignments();
+        if (state.firebaseUrl) {
+          try {
+            const token = await getTeacherAuthToken();
+            if (token) {
+              await fetch(`${state.firebaseUrl}/assignments/${encodeURIComponent(newest.id)}/proctor.json${buildAuthQuery(token)}`, {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(newest.proctor)
+              });
+            }
+          } catch {}
+        }
+      }
+      return res;
+    };
+  }
+
+  // 9.4 Chèn nút Giám sát Liêm chính vào Monitor + Khung Proctoring vào Tạo Đề + Huy hiệu Trust Score vào dòng bảng
+  function injectMonitorIntegrityUI() {
+    if (state.role !== "teacher") return;
+
+    // A. Chèn nút "Trung tâm Giám sát Liêm chính ProMax" vào sidebar Monitor
+    if (state.teacherTab === "monitor") {
+      const m2Btn = document.querySelector('button[onclick*="openModel2HubModal"]');
+      if (m2Btn && !document.getElementById("btn-integrity-cc-v3")) {
+        const subs = typeof getFilteredMonitorSubmissions === "function" ? getFilteredMonitorSubmissions() : [];
+        const alertCnt = subs.filter(s => window.getSubmissionIntegrity(s).trustScore < 70).length;
+        const btn = document.createElement("button");
+        btn.id = "btn-integrity-cc-v3";
+        btn.type = "button";
+        btn.onclick = () => window.openIntegrityCommandCenterModal("alerts");
+        btn.className = `w-full py-2.5 px-3.5 rounded-xl ${alertCnt > 0 ? "bg-rose-600 hover:bg-rose-700 text-white" : "bg-slate-800 hover:bg-slate-900 text-white"} text-xs font-extrabold inline-flex items-center justify-center gap-2 shadow-sm transition`;
+        btn.innerHTML = `<i data-lucide="shield-alert" class="w-4 h-4 text-amber-300 shrink-0"></i><span>Giám sát Liêm chính ProMax ${alertCnt > 0 ? `(${alertCnt} nghi vấn)` : ""}</span>`;
+        m2Btn.parentElement.insertBefore(btn, m2Btn);
+      }
+
+      // Chèn huy hiệu Điểm Tin cậy vào từng dòng bài nộp
+      document.querySelectorAll('button[onclick^="openMonitorReviewModal("]').forEach(btn => {
+        const tr = btn.closest("tr");
+        if (!tr || tr.dataset.integBadged === "1") return;
+        const m = btn.getAttribute("onclick").match(/'([^']+)'/);
+        if (!m) return;
+        const sub = (state.submissions || []).find(s => s.id === m[1]);
+        if (!sub) return;
+        tr.dataset.integBadged = "1";
+        const ig = window.getSubmissionIntegrity(sub);
+        const risk = getRiskMeta(ig.trustScore);
+        const firstTd = tr.querySelector("td");
+        if (firstTd) {
+          const pill = document.createElement("div");
+          pill.className = "mt-1 flex items-center gap-1 flex-wrap";
+          pill.innerHTML = `<span class="px-1.5 py-0.5 rounded-md border text-[10px] font-black ${risk.cls}">${risk.emoji} Tin cậy ${ig.trustScore}</span>${renderFlagBadgesHtml(ig.flags, 2)}`;
+          firstTd.appendChild(pill);
+        }
+      });
+    }
+
+    // B. Chèn Step 4B Proctoring Settings vào khung Tạo Đề GV giao
+    if (state.teacherTab === "assignments" && state.asgBuilder?.open) {
+      const hideCb = document.querySelector('input[onchange*="hideAnswersUntilClose"]');
+      if (hideCb && !document.getElementById("asg-proctor-v3-box")) {
+        const parentBox = hideCb.closest(".p-4");
+        if (parentBox) {
+          const b = state.asgBuilder;
+          const div = document.createElement("div");
+          div.id = "asg-proctor-v3-box";
+          div.className = "mt-3 pt-3 border-t border-slate-200 space-y-2.5 text-xs";
+          div.innerHTML = `
+            <div class="font-black text-rose-800 uppercase">🛡️ 4B. Giám sát Phòng thi Chống gian lận (ProMax v3)</div>
+            <div class="flex flex-wrap gap-4 font-bold text-slate-800">
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" ${b.proctorStrict ? "checked" : ""} onchange="state.asgBuilder.proctorStrict = this.checked" class="w-4 h-4 accent-rose-600" />
+                <span>🖥️ Bắt buộc Toàn màn hình (PC), chặn Copy / DevTools / Mở nhiều tab</span>
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer text-rose-800">
+                <input type="checkbox" ${b.proctorAutoSubmit ? "checked" : ""} onchange="state.asgBuilder.proctorAutoSubmit = this.checked" class="w-4 h-4 accent-rose-600" />
+                <span>🚨 Tự động thu bài nếu vượt ngưỡng vi phạm</span>
+              </label>
+            </div>
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div>
+                <label class="block text-[11px] font-bold text-slate-600 mb-1">Số lần rời nặng tối đa</label>
+                <input type="number" min="1" max="15" value="${b.proctorMaxLeaves || 3}"
+                  onchange="state.asgBuilder.proctorMaxLeaves = Math.max(1, parseInt(this.value,10)||3)"
+                  class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-black text-center" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-bold text-slate-600 mb-1">Tổng giây rời tối đa</label>
+                <input type="number" min="10" max="300" value="${b.proctorMaxAwaySec || 45}"
+                  onchange="state.asgBuilder.proctorMaxAwaySec = Math.max(10, parseInt(this.value,10)||45)"
+                  class="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-black text-center" />
+              </div>
+            </div>
+          `;
+          parentBox.appendChild(div);
+        }
+      }
+    }
+
+    if (typeof refreshIcons === "function") refreshIcons();
+  }
+
+  const _origRenderAppV3 = window.renderApp;
+  if (typeof _origRenderAppV3 === "function") {
+    window.renderApp = function () {
+      const res = _origRenderAppV3.apply(this, arguments);
+      injectMonitorIntegrityUI();
+      if (state.activeExam && vault && vault.active) {
+        updateLiveProctorBadge();
+      }
+      return res;
+    };
+  }
+
+  const _origRenderMonitorDynV3 = window.renderMonitorDynamicSections;
+  if (typeof _origRenderMonitorDynV3 === "function") {
+    window.renderMonitorDynamicSections = function () {
+      const res = _origRenderMonitorDynV3.apply(this, arguments);
+      injectMonitorIntegrityUI();
+      return res;
+    };
+  }
+
+  const _origSyncFBV3 = window.syncFromFirebase;
+  if (typeof _origSyncFBV3 === "function") {
+    window.syncFromFirebase = async function () {
+      const res = await _origSyncFBV3.apply(this, arguments);
+      await syncAppSettingsFromFirebase();
+      return res;
+    };
+  }
+
+  // Đồng bộ /app_settings ngay lúc tải trang
+  if (state.firebaseUrl) {
+    syncAppSettingsFromFirebase().then(() => {
+      if (state.role === "student" && state.studentTab === "practice" && typeof renderApp === "function") {
+        renderApp();
+      }
+    });
+  }
+})();
+</script>
 </body>
 </html>
