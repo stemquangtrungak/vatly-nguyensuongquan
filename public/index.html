@@ -516,7 +516,7 @@
        const ROOT_ADMIN_UIDS   = ["abc123XYZ..."];
     ========================================================================= */
     const ROOT_ADMIN_EMAILS = ["stemquangtrungak@gmail.com"];
-    const ROOT_ADMIN_UIDS = ["5LoMg9CTUXarB7Ef5umIEBQMLGz1"];
+    const ROOT_ADMIN_UIDS = ["Oyq7vJcC6eQydoWppAdkeg6uYNP2"];
 
     /* =========================================================================
        1. CONSTANTS & STORAGE KEYS
@@ -18912,6 +18912,1014 @@ YÊU CẦU ĐẦU RA: Trả về DUY NHẤT một đối tượng JSON hợp l�
         showToast("Lỗi gửi bài lên máy chủ (đáp án vẫn còn nguyên — hãy bấm Nộp lại): " + err.message, "error");
       }
     };
+  }
+})();
+</script>
+<!-- =========================================================================
+     MÔ-ĐUN IN / XUẤT PDF BẢNG ĐIỂM ĐỀ GV GIAO & ĐỘ TIN CẬY THEO LỚP (PRO)
+     • Hiển thị đủ sĩ số từ /class_rosters (gồm cả HS chưa nộp) + Lớp Bồi dưỡng
+     • Cột điểm các Đề GV giao: mặc định lấy ĐIỂM CAO NHẤT khi làm nhiều lượt
+     • Độ tin cậy TB tính trên TẤT CẢ các lần thi đề giao & tự luyện
+     • Bản in Vector A4 Ngang / Dọc sắc nét, tự lặp tiêu đề bảng khi sang trang
+========================================================================= -->
+<style id="vl12-class-pdf-report-css">
+  .pdf-gb-preview-wrap {
+    background: #e2e8f0;
+    border-radius: 16px;
+    padding: 14px;
+    overflow-x: auto;
+    border: 1px solid #cbd5e1;
+  }
+  body.dark-mode .pdf-gb-preview-wrap {
+    background: #0f1d27 !important;
+    border-color: #2b485c !important;
+  }
+  .pdf-gb-paper {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    border-radius: 12px;
+    padding: 18px 20px;
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+    min-width: 860px;
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+  .pdf-gb-paper * {
+    box-sizing: border-box;
+  }
+  .pdf-gb-table {
+    width: 100%;
+    border-collapse: collapse;
+    color: #0f172a;
+  }
+  .pdf-gb-table thead {
+    display: table-header-group;
+  }
+  .pdf-gb-table tfoot {
+    display: table-footer-group;
+  }
+  .pdf-gb-table tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .pdf-gb-table th,
+  .pdf-gb-table td {
+    border: 1px solid #cbd5e1;
+    padding: 5px 6px;
+    vertical-align: middle;
+  }
+  .pdf-gb-table thead th {
+    background: #004D40 !important;
+    color: #ffffff !important;
+    font-weight: 800;
+    text-align: center;
+    line-height: 1.25;
+  }
+  .pdf-gb-table tbody tr:nth-child(even) td {
+    background: #f8fafc;
+  }
+  .pdf-gb-table tbody tr.row-missing-all td {
+    background: #fff5f5;
+  }
+  .pdf-gb-table tfoot td {
+    background: #e0f2f1 !important;
+    color: #004D40 !important;
+    font-weight: 800;
+    border-top: 2px solid #004D40;
+  }
+  @media print {
+    body.printing-gradebook #print-report-sheet {
+      background: #ffffff !important;
+      color: #0f172a !important;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+    body.printing-gradebook .pdf-gb-paper {
+      min-width: 0 !important;
+      width: 100% !important;
+      padding: 0 !important;
+      box-shadow: none !important;
+      border-radius: 0 !important;
+    }
+  }
+</style>
+
+<script id="vl12-class-pdf-report-pro">
+(function () {
+  "use strict";
+
+  if (window.__VL12_CLASS_PDF_GRADEBOOK_LOADED) return;
+  window.__VL12_CLASS_PDF_GRADEBOOK_LOADED = true;
+
+  const pdfState = {
+    classId: "",
+    selectedAsgIds: [],
+    asgInitializedFor: "",
+    scoreRule: "max",            // Mặc định: "max" (Điểm cao nhất) | "latest" | "first"
+    orientation: "landscape",    // "landscape" (A4 Ngang) | "portrait" (A4 Dọc)
+    zeroForMissing: false,       // Tính 0đ cho bài chưa nộp khi tính ĐTB Đề giao
+    includeOffRoster: true,      // Gồm cả HS có bài nộp nhưng ngoài sổ lớp
+    includePersonalAsg: false,   // Có liệt kê phiếu bổ trợ cá nhân không
+    showAttemptBreakdown: true   // Hiện cột Số lượt (Giao / Luyện)
+  };
+
+  function fmtVnScore(num) {
+    if (num === null || num === undefined || Number.isNaN(Number(num))) return "—";
+    return Number(num).toFixed(2).replace(".", ",");
+  }
+
+  function getAccessibleClassesForPDF() {
+    const perm = typeof getCurrentTeacherPermission === "function" ? getCurrentTeacherPermission() : null;
+    if (!perm || !perm.active || ["disabled", "unassigned", "rules_error", "loading"].includes(perm.role)) {
+      return { perm: null, regular: [], custom: [] };
+    }
+    const regular = perm.hasAllClasses ? [...CLASSES] : [...(perm.allowedClasses || [])];
+    const myEmail = (state.teacherAuth?.email || "").trim().toLowerCase();
+    const custom = (state.customClasses || []).filter(c =>
+      perm.isAdmin || (c.ownerEmail || "").trim().toLowerCase() === myEmail
+    );
+    return { perm, regular, custom };
+  }
+
+  function getRosterListForTarget(classId) {
+    if (String(classId).startsWith("GRP_")) {
+      const grp = (state.customClasses || []).find(c => c.id === classId);
+      if (!grp || !grp.members || typeof grp.members !== "object") {
+        return { isGroup: true, groupObj: grp || null, hasRoster: false, students: [] };
+      }
+      const arr = Object.values(grp.members)
+        .filter(Boolean)
+        .sort((a, b) => String(a.studentName || "").localeCompare(String(b.studentName || ""), "vi"))
+        .map((m, idx) => ({
+          stt: idx + 1,
+          fullName: String(m.studentName || "").trim(),
+          homeClass: m.homeClass || "",
+          studentKey: m.studentKey || normalizeStudentKey(m.homeClass || grp.name, m.studentName),
+          canonKey: normalizeStudentKey(m.homeClass || grp.name, m.studentName),
+          offRoster: false
+        }));
+      return { isGroup: true, groupObj: grp, hasRoster: arr.length > 0, students: arr };
+    }
+
+    const rObj = (state.classRosters || {})[classId];
+    const list = (rObj && Array.isArray(rObj.students)) ? rObj.students : [];
+    const students = list.map((s, idx) => ({
+      stt: s.stt || (idx + 1),
+      fullName: String(s.fullName || "").trim(),
+      homeClass: classId,
+      studentKey: s.studentKey || normalizeStudentKey(classId, s.fullName),
+      canonKey: normalizeStudentKey(classId, s.fullName),
+      offRoster: false
+    }));
+    return { isGroup: false, groupObj: null, hasRoster: students.length > 0, students };
+  }
+
+  function getRelevantAssignmentsForClass(classId, includePersonal) {
+    const rosterInfo = getRosterListForTarget(classId);
+    const homeClassSet = new Set(rosterInfo.isGroup
+      ? rosterInfo.students.map(s => s.homeClass).filter(Boolean)
+      : [classId]
+    );
+    const memberKeySet = new Set(rosterInfo.students.map(s => s.canonKey));
+
+    const classSubs = (state.submissions || []).filter(s => {
+      if (!s || !canTeacherAccessSubmission(s)) return false;
+      if (rosterInfo.isGroup) {
+        const ck = normalizeStudentKey(s.className, s.studentName);
+        return memberKeySet.has(ck) || rosterInfo.students.some(m => m.studentKey === s.studentKey);
+      }
+      return s.className === classId;
+    });
+
+    const list = (state.assignments || []).filter(asg => {
+      if (!asg || !asg.id) return false;
+      const isPersonal = Boolean(asg.isPersonalRemediation) || (Array.isArray(asg.targetStudentKeys) && asg.targetStudentKeys.filter(Boolean).length > 0);
+      if (isPersonal && !includePersonal) return false;
+
+      const targets = Array.isArray(asg.targetClasses) ? asg.targetClasses : [];
+      const targeted = targets.includes("ALL") || targets.includes(classId) || (rosterInfo.isGroup && targets.some(t => homeClassSet.has(t)));
+      if (targeted) return true;
+      return classSubs.some(s => typeof window.submissionMatchesAssignment === "function"
+        ? window.submissionMatchesAssignment(s, asg)
+        : s.assignmentId === asg.id);
+    });
+
+    // Sắp xếp tăng dần theo thời gian tạo để bảng điểm đọc tự nhiên từ trái sang phải: Bài 1 → Bài 2 → ...
+    return list.sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
+  }
+
+  function getTrustTierInfo(avgTrust) {
+    if (avgTrust === null || avgTrust === undefined || Number.isNaN(avgTrust)) {
+      return { label: "Chưa làm bài", short: "—", color: "#64748b", bg: "#f1f5f9", border: "#cbd5e1", bar: "#94a3b8" };
+    }
+    if (avgTrust >= 90) {
+      return { label: "Nghiêm túc", short: "Nghiêm túc", color: "#047857", bg: "#ecfdf5", border: "#6ee7b7", bar: "#10b981" };
+    }
+    if (avgTrust >= 70) {
+      return { label: "Lưu ý nhẹ", short: "Lưu ý nhẹ", color: "#b45309", bg: "#fffbeb", border: "#fcd34d", bar: "#f59e0b" };
+    }
+    if (avgTrust >= 45) {
+      return { label: "Nghi vấn", short: "Nghi vấn", color: "#c2410c", bg: "#fff7ed", border: "#fdba74", bar: "#f97316" };
+    }
+    return { label: "Báo động đỏ", short: "Báo động đỏ", color: "#be123c", bg: "#fff1f2", border: "#fda4af", bar: "#e11d48" };
+  }
+
+  function pickScoreByRule(asgSubs, rule) {
+    if (!asgSubs || asgSubs.length === 0) return null;
+    const chrono = [...asgSubs].sort((a, b) => new Date(a.submittedAt || 0) - new Date(b.submittedAt || 0));
+    if (rule === "first") return chrono[0];
+    if (rule === "latest") return chrono[chrono.length - 1];
+    // Mặc định: "max" (Điểm cao nhất; nếu bằng điểm nhau thì lấy bài có điểm tin cậy cao hơn)
+    return [...chrono].sort((a, b) => {
+      const diff = Number(b.score10 || 0) - Number(a.score10 || 0);
+      if (Math.abs(diff) > 0.0001) return diff;
+      const tA = typeof window.getSubmissionIntegrity === "function" ? window.getSubmissionIntegrity(a).trustScore : 100;
+      const tB = typeof window.getSubmissionIntegrity === "function" ? window.getSubmissionIntegrity(b).trustScore : 100;
+      return tB - tA;
+    })[0];
+  }
+
+  function isSubAssignedExam(sub) {
+    if (!sub) return false;
+    if (sub.assignmentId) return true;
+    if (typeof window.resolveEffectiveAssignmentForSubmission === "function") {
+      return Boolean(window.resolveEffectiveAssignmentForSubmission(sub));
+    }
+    return false;
+  }
+
+  function buildClassGradebookDataset() {
+    const classId = pdfState.classId;
+    const rosterInfo = getRosterListForTarget(classId);
+    const allClassAsgs = getRelevantAssignmentsForClass(classId, pdfState.includePersonalAsg);
+
+    if (pdfState.asgInitializedFor !== `${classId}_${pdfState.includePersonalAsg}`) {
+      pdfState.asgInitializedFor = `${classId}_${pdfState.includePersonalAsg}`;
+      pdfState.selectedAsgIds = allClassAsgs.map(a => a.id);
+    } else {
+      const validIds = new Set(allClassAsgs.map(a => a.id));
+      pdfState.selectedAsgIds = (pdfState.selectedAsgIds || []).filter(id => validIds.has(id));
+    }
+    const selectedAsgs = allClassAsgs.filter(a => pdfState.selectedAsgIds.includes(a.id));
+
+    // Gom bài nộp hợp lệ thuộc quyền giáo viên
+    const allSubs = (state.submissions || []).filter(s => s && canTeacherAccessSubmission(s));
+    const subByCanon = new Map();
+    const subByStored = new Map();
+    const classRawSubs = [];
+
+    allSubs.forEach(s => {
+      const ck = normalizeStudentKey(s.className, s.studentName);
+      if (!subByCanon.has(ck)) subByCanon.set(ck, []);
+      subByCanon.get(ck).push(s);
+      if (s.studentKey) {
+        if (!subByStored.has(s.studentKey)) subByStored.set(s.studentKey, []);
+        subByStored.get(s.studentKey).push(s);
+      }
+      if (!rosterInfo.isGroup && s.className === classId) {
+        classRawSubs.push(s);
+      }
+    });
+
+    const matchedSubIds = new Set();
+    const studentList = rosterInfo.students.map(s => ({ ...s }));
+
+    // Nếu chưa có sổ lớp chính khóa -> dựng danh sách từ các HS đã nộp của lớp đó
+    if (!rosterInfo.hasRoster && !rosterInfo.isGroup) {
+      const seenMap = new Map();
+      classRawSubs.forEach(s => {
+        const ck = normalizeStudentKey(s.className, s.studentName);
+        if (!seenMap.has(ck)) {
+          seenMap.set(ck, {
+            fullName: String(s.studentName || "").trim(),
+            homeClass: classId,
+            studentKey: s.studentKey || ck,
+            canonKey: ck,
+            offRoster: false
+          });
+        }
+      });
+      const fallbackArr = [...seenMap.values()].sort((a, b) => {
+        const lastA = a.fullName.split(/\s+/).pop() || a.fullName;
+        const lastB = b.fullName.split(/\s+/).pop() || b.fullName;
+        return lastA.localeCompare(lastB, "vi") || a.fullName.localeCompare(b.fullName, "vi");
+      });
+      fallbackArr.forEach((st, i) => studentList.push({ ...st, stt: i + 1 }));
+    }
+
+    // Tạo dòng dữ liệu cho từng học sinh trong sổ lớp
+    const rows = studentList.map(stu => {
+      const mergedMap = new Map();
+      (subByCanon.get(stu.canonKey) || []).forEach(s => mergedMap.set(s.id, s));
+      if (stu.studentKey) {
+        (subByStored.get(stu.studentKey) || []).forEach(s => mergedMap.set(s.id, s));
+      }
+      const stuAllSubs = [...mergedMap.values()];
+      stuAllSubs.forEach(s => matchedSubIds.add(s.id));
+      return computeStudentRow(stu, stuAllSubs, selectedAsgs);
+    });
+
+    // Bổ sung học sinh có bài nộp thuộc lớp nhưng tên chưa khớp Sổ lớp (tránh sót điểm)
+    let offRosterCount = 0;
+    if (rosterInfo.hasRoster && !rosterInfo.isGroup && pdfState.includeOffRoster) {
+      const offMap = new Map();
+      classRawSubs.forEach(s => {
+        if (matchedSubIds.has(s.id)) return;
+        const ck = normalizeStudentKey(s.className, s.studentName);
+        if (!offMap.has(ck)) {
+          offMap.set(ck, {
+            fullName: String(s.studentName || "").trim(),
+            homeClass: classId,
+            studentKey: s.studentKey || ck,
+            canonKey: ck,
+            offRoster: true,
+            subs: []
+          });
+        }
+        offMap.get(ck).subs.push(s);
+      });
+      [...offMap.values()]
+        .sort((a, b) => a.fullName.localeCompare(b.fullName, "vi"))
+        .forEach(item => {
+          offRosterCount++;
+          rows.push(computeStudentRow({ ...item, stt: rows.length + 1 }, item.subs, selectedAsgs));
+        });
+    }
+
+    // Tổng hợp thống kê toàn lớp & từng cột đề giao
+    const totalStudents = rows.length;
+    const activeStudents = rows.filter(r => r.totalAttempts > 0).length;
+    const totalExpectedAsgCells = totalStudents * selectedAsgs.length;
+    let totalSubmittedAsgCells = 0;
+
+    const colStats = selectedAsgs.map((asg, colIdx) => {
+      let submitted = 0;
+      let sum = 0;
+      rows.forEach(r => {
+        const cell = r.asgCells[colIdx];
+        if (cell && cell.score !== null) {
+          submitted++;
+          sum += cell.score;
+          totalSubmittedAsgCells++;
+        }
+      });
+      return {
+        asgId: asg.id,
+        submitted,
+        avg: submitted > 0 ? (sum / submitted) : null
+      };
+    });
+
+    const rowsWithAvg = rows.filter(r => r.avgAsgScore !== null);
+    const classAvgAsg = rowsWithAvg.length > 0
+      ? rowsWithAvg.reduce((a, r) => a + r.avgAsgScore, 0) / rowsWithAvg.length
+      : null;
+    const passCount = rowsWithAvg.filter(r => r.avgAsgScore >= 5.0).length;
+    const goodCount = rowsWithAvg.filter(r => r.avgAsgScore >= 8.0).length;
+
+    const rowsWithTrust = rows.filter(r => r.avgTrust !== null);
+    const classAvgTrust = rowsWithTrust.length > 0
+      ? Math.round(rowsWithTrust.reduce((a, r) => a + r.avgTrust, 0) / rowsWithTrust.length)
+      : null;
+    const lowTrustStudents = rowsWithTrust.filter(r => r.avgTrust < 70).length;
+
+    const totalAsgAttemptsAll = rows.reduce((a, r) => a + r.asgAttemptsTotal, 0);
+    const totalPracticeAttemptsAll = rows.reduce((a, r) => a + r.practiceAttemptsTotal, 0);
+
+    return {
+      classId,
+      classTitle: rosterInfo.isGroup
+        ? `Nhóm bồi dưỡng: ${rosterInfo.groupObj?.name || classId}`
+        : formatClassLabel(classId),
+      isGroup: rosterInfo.isGroup,
+      hasRoster: rosterInfo.hasRoster,
+      offRosterCount,
+      allClassAsgs,
+      selectedAsgs,
+      rows,
+      colStats,
+      summary: {
+        totalStudents,
+        activeStudents,
+        totalSubmittedAsgCells,
+        totalExpectedAsgCells,
+        asgCompletionPct: totalExpectedAsgCells > 0 ? Math.round((totalSubmittedAsgCells / totalExpectedAsgCells) * 100) : 0,
+        classAvgAsg,
+        passPct: rowsWithAvg.length > 0 ? Math.round((passCount / rowsWithAvg.length) * 100) : 0,
+        goodPct: rowsWithAvg.length > 0 ? Math.round((goodCount / rowsWithAvg.length) * 100) : 0,
+        classAvgTrust,
+        lowTrustStudents,
+        totalAsgAttemptsAll,
+        totalPracticeAttemptsAll
+      }
+    };
+  }
+
+  function computeStudentRow(stu, stuAllSubs, selectedAsgs) {
+    const asgCells = selectedAsgs.map(asg => {
+      const matched = stuAllSubs.filter(s => typeof window.submissionMatchesAssignment === "function"
+        ? window.submissionMatchesAssignment(s, asg)
+        : s.assignmentId === asg.id);
+      const picked = pickScoreByRule(matched, pdfState.scoreRule);
+      return {
+        asgId: asg.id,
+        score: picked ? Number(picked.score10 || 0) : null,
+        attempts: matched.length
+      };
+    });
+
+    const submittedCells = asgCells.filter(c => c.score !== null);
+    let avgAsgScore = null;
+    if (selectedAsgs.length > 0) {
+      if (pdfState.zeroForMissing) {
+        avgAsgScore = asgCells.reduce((acc, c) => acc + (c.score !== null ? c.score : 0), 0) / selectedAsgs.length;
+      } else if (submittedCells.length > 0) {
+        avgAsgScore = submittedCells.reduce((acc, c) => acc + c.score, 0) / submittedCells.length;
+      }
+    }
+
+    // Độ tin cậy TB tính trên TẤT CẢ các lần thi Đề GV giao + Tự luyện
+    let trustSum = 0;
+    let asgAttemptsTotal = 0;
+    let practiceAttemptsTotal = 0;
+    let lowTrustCount = 0;
+
+    stuAllSubs.forEach(s => {
+      const ig = typeof window.getSubmissionIntegrity === "function"
+        ? window.getSubmissionIntegrity(s)
+        : { trustScore: Math.max(25, 100 - Number(s.tabSwitchCount || 0) * 10) };
+      const t = Number(ig.trustScore ?? 100);
+      trustSum += t;
+      if (t < 70) lowTrustCount++;
+      if (isSubAssignedExam(s)) asgAttemptsTotal++;
+      else practiceAttemptsTotal++;
+    });
+
+    const totalAttempts = stuAllSubs.length;
+    const avgTrust = totalAttempts > 0 ? Math.round(trustSum / totalAttempts) : null;
+
+    return {
+      ...stu,
+      asgCells,
+      submittedAsgCount: submittedCells.length,
+      avgAsgScore,
+      asgAttemptsTotal,
+      practiceAttemptsTotal,
+      totalAttempts,
+      avgTrust,
+      lowTrustCount,
+      trustTier: getTrustTierInfo(avgTrust)
+    };
+  }
+
+  function renderGradebookPaperHtml(ds) {
+    const perm = typeof getCurrentTeacherPermission === "function" ? getCurrentTeacherPermission() : null;
+    const teacherName = (perm && perm.displayName && !perm.displayName.includes("@"))
+      ? perm.displayName.replace(/\s*\([^)]*\)\s*/g, "").trim()
+      : "Nguyễn Sương Quân";
+
+    const now = new Date();
+    const dateStr = now.toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit", year: "numeric" });
+    const ruleLabel = pdfState.scoreRule === "max"
+      ? "Điểm cao nhất"
+      : pdfState.scoreRule === "latest"
+        ? "Lượt mới nhất"
+        : "Lượt đầu tiên";
+
+    const asgCount = ds.selectedAsgs.length;
+    const tblFontSize = asgCount >= 9 ? "8.5px" : asgCount >= 6 ? "9.5px" : "10.5px";
+    const classTrustTier = getTrustTierInfo(ds.summary.classAvgTrust);
+
+    return `
+      <div class="pdf-gb-paper">
+        <!-- Header Hành chính Tông Xanh cổ vịt đậm -->
+        <div style="background:linear-gradient(90deg,#003D33 0%,#004D40 55%,#00695C 100%);color:#ffffff;padding:12px 16px;border-radius:10px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:12px;">
+          <div>
+            <div style="font-size:9px;letter-spacing:0.06em;text-transform:uppercase;color:#a7f3d0;font-weight:700;">
+              TRƯỜNG THPT SỐ 2 QUANG TRUNG • TỔ VẬT LÝ – CÔNG NGHỆ • MÔN VẬT LÝ 12
+            </div>
+            <div style="font-size:16px;font-weight:900;margin-top:2px;letter-spacing:0.01em;">
+              BẢNG TỔNG HỢP ĐIỂM ĐỀ GIAO &amp; ĐỘ TIN CẬY — ${escapeHTML(ds.classTitle.toUpperCase())}
+            </div>
+            <div style="font-size:10px;color:#e0f2f1;margin-top:3px;">
+              Sĩ số: <strong>${ds.summary.totalStudents} HS</strong> •
+              Số đề giao thống kê: <strong>${asgCount} bài</strong> (Quy tắc nhiều lượt: <strong>${ruleLabel}</strong>) •
+              Ngày xuất: <strong>${dateStr}</strong>
+            </div>
+          </div>
+          <div style="text-align:right;flex-shrink:0;background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.25);padding:6px 10px;border-radius:8px;">
+            <div style="font-size:9px;text-transform:uppercase;color:#fde68a;font-weight:800;">Độ tin cậy TB lớp</div>
+            <div style="font-size:17px;font-weight:900;color:#ffffff;line-height:1.15;">${ds.summary.classAvgTrust !== null ? ds.summary.classAvgTrust + "%" : "—"}</div>
+            <div style="font-size:9px;color:#d1fae5;font-weight:700;">${escapeHTML(classTrustTier.label)}</div>
+          </div>
+        </div>
+
+        <!-- 4 Thẻ KPI Tổng quan -->
+        <div class="print-avoid-break" style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px;">
+          <div style="border:1.5px solid #cbd5e1;border-radius:8px;padding:7px 10px;background:#f8fafc;">
+            <div style="font-size:8.5px;font-weight:800;color:#475569;text-transform:uppercase;">Sĩ số / Đã tham gia</div>
+            <div style="font-size:15px;font-weight:900;color:#004D40;margin-top:1px;">${ds.summary.activeStudents} / ${ds.summary.totalStudents} HS</div>
+            <div style="font-size:9px;color:#64748b;">Chưa làm bài nào: <strong>${ds.summary.totalStudents - ds.summary.activeStudents} HS</strong></div>
+          </div>
+          <div style="border:1.5px solid #99f6e4;border-radius:8px;padding:7px 10px;background:#f0fdfa;">
+            <div style="font-size:8.5px;font-weight:800;color:#0f766e;text-transform:uppercase;">Tỉ lệ nộp Đề GV giao</div>
+            <div style="font-size:15px;font-weight:900;color:#004D40;margin-top:1px;">${asgCount > 0 ? ds.summary.asgCompletionPct + "%" : "—"}</div>
+            <div style="font-size:9px;color:#0f766e;">${ds.summary.totalSubmittedAsgCells}/${ds.summary.totalExpectedAsgCells} bài giao đã nộp</div>
+          </div>
+          <div style="border:1.5px solid #bfdbfe;border-radius:8px;padding:7px 10px;background:#eff6ff;">
+            <div style="font-size:8.5px;font-weight:800;color:#1d4ed8;text-transform:uppercase;">Điểm TB Đề giao lớp</div>
+            <div style="font-size:15px;font-weight:900;color:#1e3a8a;margin-top:1px;">${fmtVnScore(ds.summary.classAvgAsg)} <span style="font-size:10px;font-weight:600;color:#64748b;">/ 10</span></div>
+            <div style="font-size:9px;color:#1e40af;">Đạt ≥5: <strong>${ds.summary.passPct}%</strong> • Khá/Giỏi ≥8: <strong>${ds.summary.goodPct}%</strong></div>
+          </div>
+          <div style="border:1.5px solid ${classTrustTier.border};border-radius:8px;padding:7px 10px;background:${classTrustTier.bg};">
+            <div style="font-size:8.5px;font-weight:800;color:${classTrustTier.color};text-transform:uppercase;">Tin cậy TB (Thi &amp; Luyện)</div>
+            <div style="font-size:15px;font-weight:900;color:${classTrustTier.color};margin-top:1px;">${ds.summary.classAvgTrust !== null ? ds.summary.classAvgTrust + "%" : "—"}</div>
+            <div style="font-size:9px;color:#334155;">Tổng ${ds.summary.totalAsgAttemptsAll} giao · ${ds.summary.totalPracticeAttemptsAll} luyện • <strong>${ds.summary.lowTrustStudents} HS &lt;70%</strong></div>
+          </div>
+        </div>
+
+        <!-- Bảng điểm chính -->
+        <table class="pdf-gb-table" style="font-size:${tblFontSize};">
+          <thead>
+            <tr>
+              <th style="width:28px;">STT</th>
+              <th style="text-align:left;min-width:148px;">Họ và tên học sinh</th>
+              ${ds.isGroup ? `<th style="width:46px;">Lớp</th>` : ""}
+              ${ds.selectedAsgs.map((asg, i) => {
+                const shortT = String(asg.title || "").length > 26
+                  ? String(asg.title).slice(0, 25) + "…"
+                  : String(asg.title || "");
+                return `<th style="min-width:58px;" title="${escapeHTML(asg.title)}">
+                  <div style="color:#fde68a;font-size:9px;">Bài ${i + 1}</div>
+                  <div style="font-weight:600;font-size:8px;opacity:0.95;margin-top:1px;">${escapeHTML(shortT)}</div>
+                </th>`;
+              }).join("")}
+              ${asgCount > 0 ? `<th style="width:62px;background:#00332B !important;">ĐTB<br/><span style="font-weight:500;font-size:8px;">Đề giao</span></th>` : ""}
+              ${pdfState.showAttemptBreakdown ? `<th style="width:68px;">Số lượt<br/><span style="font-weight:500;font-size:8px;">Giao / Luyện</span></th>` : ""}
+              <th style="width:116px;background:#00332B !important;">Độ tin cậy TB<br/><span style="font-weight:500;font-size:8px;">(Tất cả thi &amp; luyện)</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            ${ds.rows.length === 0 ? `
+              <tr>
+                <td colspan="${4 + (ds.isGroup ? 1 : 0) + asgCount + (asgCount > 0 ? 1 : 0) + (pdfState.showAttemptBreakdown ? 1 : 0)}" style="text-align:center;padding:18px;color:#64748b;">
+                  Chưa có danh sách học sinh hoặc bài nộp cho lớp này.
+                </td>
+              </tr>
+            ` : ds.rows.map(r => {
+              const noAnyAsg = asgCount > 0 && r.submittedAsgCount === 0;
+              const avgColor = r.avgAsgScore === null
+                ? "#94a3b8"
+                : r.avgAsgScore >= 8.0
+                  ? "#047857"
+                  : r.avgAsgScore >= 5.0
+                    ? "#0f172a"
+                    : "#be123c";
+              const tt = r.trustTier;
+
+              return `
+                <tr class="${noAnyAsg ? "row-missing-all" : ""}">
+                  <td style="text-align:center;font-weight:700;color:#475569;">${r.stt}</td>
+                  <td style="font-weight:700;color:#0f172a;">
+                    ${escapeHTML(r.fullName)}
+                    ${r.offRoster ? `<span style="font-size:8px;font-weight:700;color:#b45309;background:#fef3c7;padding:1px 4px;border-radius:4px;margin-left:3px;">Ngoài sổ</span>` : ""}
+                  </td>
+                  ${ds.isGroup ? `<td style="text-align:center;font-weight:700;color:#3730a3;">${escapeHTML(r.homeClass)}</td>` : ""}
+                  ${r.asgCells.map(c => {
+                    if (c.score === null) {
+                      return `<td style="text-align:center;color:#9f1239;font-style:italic;font-size:8.5px;opacity:0.78;">Chưa nộp</td>`;
+                    }
+                    const scColor = c.score >= 8.0 ? "#047857" : c.score >= 5.0 ? "#0f172a" : "#be123c";
+                    const scBg = c.score >= 8.0 ? "#ecfdf5" : c.score < 5.0 ? "#fff1f2" : "transparent";
+                    return `
+                      <td style="text-align:center;background:${scBg};">
+                        <div style="font-weight:800;color:${scColor};">${fmtVnScore(c.score)}</div>
+                        ${c.attempts > 1 ? `<div style="font-size:7.5px;color:#64748b;line-height:1;">(${c.attempts} lượt)</div>` : ""}
+                      </td>
+                    `;
+                  }).join("")}
+                  ${asgCount > 0 ? `
+                    <td style="text-align:center;font-weight:900;color:${avgColor};background:${r.avgAsgScore !== null && r.avgAsgScore >= 8 ? "#ecfdf5" : r.avgAsgScore !== null && r.avgAsgScore < 5 ? "#fff1f2" : "#f8fafc"};">
+                      <div>${r.avgAsgScore !== null ? fmtVnScore(r.avgAsgScore) : "—"}</div>
+                      ${r.submittedAsgCount > 0 && r.submittedAsgCount < asgCount
+                        ? `<div style="font-size:7.5px;font-weight:600;color:#b45309;line-height:1;">(${r.submittedAsgCount}/${asgCount} bài)</div>`
+                        : ""}
+                    </td>
+                  ` : ""}
+                  ${pdfState.showAttemptBreakdown ? `
+                    <td style="text-align:center;color:#334155;">
+                      <strong style="color:#004D40;">${r.asgAttemptsTotal}</strong> / <strong style="color:#0369a1;">${r.practiceAttemptsTotal}</strong>
+                    </td>
+                  ` : ""}
+                  <td style="text-align:center;">
+                    ${r.avgTrust === null ? `
+                      <span style="color:#94a3b8;font-size:9px;">— (Chưa làm)</span>
+                    ` : `
+                      <div style="display:inline-flex;align-items:center;gap:4px;padding:1.5px 6px;border-radius:999px;background:${tt.bg};border:1px solid ${tt.border};color:${tt.color};font-weight:800;font-size:9px;white-space:nowrap;">
+                        <span>${r.avgTrust}%</span>
+                        <span style="font-weight:700;font-size:8px;">• ${escapeHTML(tt.short)}</span>
+                      </div>
+                      <div style="height:3px;width:82%;margin:2.5px auto 0;background:#e2e8f0;border-radius:99px;overflow:hidden;">
+                        <div style="height:100%;width:${r.avgTrust}%;background:${tt.bar};"></div>
+                      </div>
+                    `}
+                  </td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+          ${ds.rows.length > 0 ? `
+            <tfoot>
+              <tr>
+                <td colspan="${2 + (ds.isGroup ? 1 : 0)}" style="text-align:right;padding-right:8px;">TRUNG BÌNH / TỔNG HỢP LỚP:</td>
+                ${ds.colStats.map(cs => `
+                  <td style="text-align:center;">
+                    <div>${fmtVnScore(cs.avg)}</div>
+                    <div style="font-size:7.5px;font-weight:600;color:#0f766e;">${cs.submitted}/${ds.summary.totalStudents} nộp</div>
+                  </td>
+                `).join("")}
+                ${asgCount > 0 ? `<td style="text-align:center;font-size:11px;">${fmtVnScore(ds.summary.classAvgAsg)}</td>` : ""}
+                ${pdfState.showAttemptBreakdown ? `<td style="text-align:center;">${ds.summary.totalAsgAttemptsAll} / ${ds.summary.totalPracticeAttemptsAll}</td>` : ""}
+                <td style="text-align:center;">${ds.summary.classAvgTrust !== null ? ds.summary.classAvgTrust + "% (" + escapeHTML(classTrustTier.short) + ")" : "—"}</td>
+              </tr>
+            </tfoot>
+          ` : ""}
+        </table>
+
+        <!-- Chú thích chi tiết bài kiểm tra + Thang Độ tin cậy + Khung ký -->
+        <div class="print-avoid-break" style="margin-top:10px;display:grid;grid-template-columns:1.6fr 1fr;gap:12px;align-items:start;">
+          <div style="border:1px solid #cbd5e1;border-radius:8px;padding:8px 10px;background:#f8fafc;font-size:9px;line-height:1.45;">
+            ${asgCount > 0 ? `
+              <div style="font-weight:800;color:#004D40;margin-bottom:3px;">Danh mục Đề GV giao được tổng hợp (${ruleLabel}${pdfState.zeroForMissing ? " • Chưa nộp tính 0đ" : " • ĐTB tính trên số bài đã nộp"}):</div>
+              <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 10px;margin-bottom:6px;">
+                ${ds.selectedAsgs.map((a, i) => `<div><strong>Bài ${i + 1}:</strong> ${escapeHTML(a.title)}</div>`).join("")}
+              </div>
+            ` : ""}
+            <div style="font-weight:800;color:#004D40;margin-bottom:2px;">Quy ước Độ tin cậy trung bình (tính trên toàn bộ lượt Thi Đề giao &amp; Tự luyện):</div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;font-size:8.5px;font-weight:700;">
+              <span style="color:#047857;">● ≥ 90%: Nghiêm túc</span>
+              <span style="color:#b45309;">● 70–89%: Lưu ý nhẹ</span>
+              <span style="color:#c2410c;">● 45–69%: Nghi vấn</span>
+              <span style="color:#be123c;">● &lt; 45%: Báo động đỏ</span>
+            </div>
+          </div>
+
+          <div style="text-align:center;font-size:10px;padding-top:4px;">
+            <div style="font-style:italic;color:#334155;">An Khê, ngày ${String(now.getDate()).padStart(2, "0")} tháng ${String(now.getMonth() + 1).padStart(2, "0")} năm ${now.getFullYear()}</div>
+            <div style="font-weight:800;color:#004D40;margin-top:2px;text-transform:uppercase;">GIÁO VIÊN BỘ MÔN</div>
+            <div style="height:44px;"></div>
+            <div style="font-weight:800;color:#0f172a;">${escapeHTML(teacherName)}</div>
+          </div>
+        </div>
+
+        <div style="margin-top:6px;text-align:right;font-size:8px;color:#64748b;">
+          Xuất từ Vật Lý 12 Master • Trường THPT số 2 Quang Trung • Designed with NSQ 🌻
+        </div>
+      </div>
+    `;
+  }
+
+  window.openClassGradebookPDFModal = function (preselectClassId = null) {
+    const { perm, regular, custom } = getAccessibleClassesForPDF();
+    if (!perm) {
+      showToast("Tài khoản chưa được cấp quyền xem bảng điểm lớp!", "warning");
+      return;
+    }
+
+    const allValidIds = [...regular, ...custom.map(c => c.id)];
+    if (allValidIds.length === 0) {
+      showToast("Chưa có lớp nào trong phạm vi phụ trách!", "warning");
+      return;
+    }
+
+    if (preselectClassId && allValidIds.includes(preselectClassId)) {
+      pdfState.classId = preselectClassId;
+    } else if (!pdfState.classId || !allValidIds.includes(pdfState.classId)) {
+      if (state.monitorClassFilter && state.monitorClassFilter !== "ALL" && allValidIds.includes(state.monitorClassFilter)) {
+        pdfState.classId = state.monitorClassFilter;
+      } else {
+        // Ưu tiên chọn lớp đầu tiên đã có Sổ lớp hoặc có bài nộp
+        const firstWithData = regular.find(c => (state.classRosters?.[c]?.students?.length || 0) > 0)
+          || regular.find(c => (state.submissions || []).some(s => s.className === c))
+          || allValidIds[0];
+        pdfState.classId = firstWithData;
+      }
+    }
+
+    const ds = buildClassGradebookDataset();
+
+    openModal({
+      title: `<i data-lucide="printer" class="w-5 h-5 text-amber-300"></i> In / Xuất PDF Bảng điểm Đề giao &amp; Độ tin cậy theo lớp`,
+      maxWidthClass: "max-w-6xl",
+      bodyHtml: `
+        <div class="space-y-4 text-xs sm:text-sm">
+          <!-- Thanh thiết lập trực quan -->
+          <div class="p-4 rounded-2xl bg-teal-50/70 border border-teal-200 space-y-3">
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label class="block text-[11px] font-extrabold uppercase text-teal-900 mb-1">1. Chọn Lớp in bảng điểm</label>
+                <select onchange="window._pdfGbSet('classId', this.value)"
+                  class="w-full px-3 py-2 rounded-xl border-2 border-teal-500 bg-white text-xs sm:text-sm font-extrabold text-slate-900 outline-none">
+                  ${regular.length > 0 ? `
+                    <optgroup label="🏫 Lớp chính khóa">
+                      ${regular.map(c => {
+                        const rCnt = state.classRosters?.[c]?.students?.length || 0;
+                        return `<option value="${escapeHTML(c)}" ${pdfState.classId === c ? "selected" : ""}>${formatClassLabel(c)}${rCnt > 0 ? ` (Sổ lớp: ${rCnt} HS)` : " (Chưa nạp sổ)"}</option>`;
+                      }).join("")}
+                    </optgroup>
+                  ` : ""}
+                  ${custom.length > 0 ? `
+                    <optgroup label="🌟 Lớp / Nhóm Bồi dưỡng riêng">
+                      ${custom.map(g => {
+                        const mCnt = g.members ? Object.values(g.members).filter(Boolean).length : 0;
+                        return `<option value="${escapeHTML(g.id)}" ${pdfState.classId === g.id ? "selected" : ""}>🌟 ${escapeHTML(g.name)} (${mCnt} HS)</option>`;
+                      }).join("")}
+                    </optgroup>
+                  ` : ""}
+                </select>
+              </div>
+
+              <div>
+                <label class="block text-[11px] font-extrabold uppercase text-slate-600 mb-1">2. Quy tắc khi làm nhiều lượt</label>
+                <select onchange="window._pdfGbSet('scoreRule', this.value)"
+                  class="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-bold outline-none focus:border-teal-600">
+                  <option value="max" ${pdfState.scoreRule === "max" ? "selected" : ""}>🏆 Điểm cao nhất (Khuyên dùng)</option>
+                  <option value="latest" ${pdfState.scoreRule === "latest" ? "selected" : ""}>🕒 Lượt nộp mới nhất</option>
+                  <option value="first" ${pdfState.scoreRule === "first" ? "selected" : ""}>1️⃣ Lượt nộp đầu tiên</option>
+                </select>
+              </div>
+
+              <div>
+                <label class="block text-[11px] font-extrabold uppercase text-slate-600 mb-1">3. Khổ giấy in PDF</label>
+                <select onchange="window._pdfGbSet('orientation', this.value)"
+                  class="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-bold outline-none focus:border-teal-600">
+                  <option value="landscape" ${pdfState.orientation === "landscape" ? "selected" : ""}>📄 A4 Ngang (Nhiều cột rõ đẹp)</option>
+                  <option value="portrait" ${pdfState.orientation === "portrait" ? "selected" : ""}>📄 A4 Dọc (Khi ít bài giao)</option>
+                </select>
+              </div>
+
+              <div class="flex items-end">
+                <button type="button" onclick="window._pdfGbRefreshData()"
+                  class="w-full px-3 py-2 rounded-xl bg-white hover:bg-teal-100 text-[#004D40] border border-teal-300 text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition">
+                  <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                  <span>Cập nhật mới từ Firebase</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Tùy chọn phụ -->
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-2 pt-1 text-xs font-bold text-slate-700">
+              <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                <input type="checkbox" ${pdfState.showAttemptBreakdown ? "checked" : ""}
+                  onchange="window._pdfGbSet('showAttemptBreakdown', this.checked)" class="w-4 h-4 accent-teal-600" />
+                <span>Hiện cột Số lượt (Giao / Luyện)</span>
+              </label>
+              <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                <input type="checkbox" ${pdfState.zeroForMissing ? "checked" : ""}
+                  onchange="window._pdfGbSet('zeroForMissing', this.checked)" class="w-4 h-4 accent-teal-600" />
+                <span>Tính 0đ cho bài chưa nộp khi tính ĐTB</span>
+              </label>
+              <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                <input type="checkbox" ${pdfState.includeOffRoster ? "checked" : ""}
+                  onchange="window._pdfGbSet('includeOffRoster', this.checked)" class="w-4 h-4 accent-teal-600" />
+                <span>Gồm cả bài nộp ngoài Sổ lớp (${ds.offRosterCount})</span>
+              </label>
+              <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                <input type="checkbox" ${pdfState.includePersonalAsg ? "checked" : ""}
+                  onchange="window._pdfGbSet('includePersonalAsg', this.checked)" class="w-4 h-4 accent-teal-600" />
+                <span>Hiện cả phiếu bổ trợ cá nhân</span>
+              </label>
+            </div>
+
+            <!-- Chọn các Đề GV giao muốn đưa vào cột điểm -->
+            <div class="pt-2 border-t border-teal-200/80 space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span class="font-extrabold text-teal-950">
+                  4. Chọn các Đề GV giao đưa vào cột điểm (${ds.selectedAsgs.length}/${ds.allClassAsgs.length} bài):
+                </span>
+                <div class="flex items-center gap-2 font-bold">
+                  <button type="button" onclick="window._pdfGbSelectAsgs('all')" class="text-teal-700 hover:underline">Chọn hết</button>
+                  <span class="text-slate-300">|</span>
+                  <button type="button" onclick="window._pdfGbSelectAsgs('withSubs')" class="text-indigo-700 hover:underline">Chỉ đề đã có HS nộp</button>
+                  <span class="text-slate-300">|</span>
+                  <button type="button" onclick="window._pdfGbSelectAsgs('none')" class="text-slate-500 hover:underline">Bỏ chọn</button>
+                </div>
+              </div>
+              ${ds.allClassAsgs.length === 0 ? `
+                <div class="p-2.5 rounded-xl bg-white border border-amber-200 text-xs text-amber-900">
+                  Lớp này chưa có Đề GV giao nào. Bảng vẫn sẽ hiển thị đầy đủ danh sách học sinh, số lượt tự luyện và Độ tin cậy trung bình.
+                </div>
+              ` : `
+                <div class="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-1">
+                  ${ds.allClassAsgs.map((asg, idx) => {
+                    const checked = pdfState.selectedAsgIds.includes(asg.id);
+                    return `
+                      <button type="button" onclick="window._pdfGbToggleAsg('${escapeHTML(asg.id)}')"
+                        class="px-2.5 py-1.5 rounded-xl text-[11px] font-bold border-2 transition inline-flex items-center gap-1.5 ${
+                          checked
+                            ? "bg-[#004D40] border-[#004D40] text-white shadow-xs"
+                            : "bg-white border-slate-200 text-slate-600 hover:border-teal-400"
+                        }">
+                        <span>${checked ? "✓" : "+"}</span>
+                        <span class="max-w-[230px] truncate">Bài ${idx + 1}: ${escapeHTML(asg.title)}</span>
+                      </button>
+                    `;
+                  }).join("")}
+                </div>
+              `}
+            </div>
+          </div>
+
+          ${!ds.hasRoster && !ds.isGroup ? `
+            <div class="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+              <span>⚠️ <strong>${escapeHTML(ds.classTitle)}</strong> chưa nạp Sổ lớp (<code>class_rosters</code>), hiện đang liệt kê tạm các em đã có bài nộp.</span>
+              <button type="button" onclick="closeModal(); state.rosterUI.subTab='roster'; state.rosterUI.selectedClass='${escapeHTML(ds.classId)}'; setTeacherTab('classes');"
+                class="px-3 py-1 rounded-lg bg-[#004D40] text-white font-extrabold">Nạp Sổ lớp ngay →</button>
+            </div>
+          ` : ""}
+
+          <!-- Bản xem trước trực quan đúng chuẩn in PDF -->
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-extrabold uppercase text-slate-500">👁️ Xem trước bản in PDF (${pdfState.orientation === "landscape" ? "A4 Ngang" : "A4 Dọc"}):</span>
+              <span class="text-[11px] text-slate-500">Mẹo: Khi bấm <strong>In / Lưu PDF</strong>, chọn Máy in là <strong>Save as PDF</strong> và tích <strong>Background graphics</strong> để giữ nguyên màu sắc.</span>
+            </div>
+            <div class="pdf-gb-preview-wrap">
+              ${renderGradebookPaperHtml(ds)}
+            </div>
+          </div>
+        </div>
+      `,
+      footerHtml: `
+        <div class="flex flex-wrap items-center justify-between gap-2 w-full">
+          <button type="button" onclick="window._pdfGbCopyMissingSummary()"
+            class="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-extrabold inline-flex items-center gap-1.5 transition">
+            <i data-lucide="copy" class="w-3.5 h-3.5"></i> Copy HS còn thiếu bài giao
+          </button>
+          <div class="flex items-center gap-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-200 transition">Đóng</button>
+            <button type="button" onclick="window.printClassGradebookPDF()"
+              class="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#004D40] to-emerald-600 hover:from-[#003D33] hover:to-emerald-700 text-white text-xs sm:text-sm font-extrabold inline-flex items-center gap-2 shadow-md transition">
+              <i data-lucide="printer" class="w-4 h-4 text-amber-300"></i>
+              <span>🖨️ In / Lưu PDF Bảng điểm (${pdfState.orientation === "landscape" ? "A4 Ngang" : "A4 Dọc"})</span>
+            </button>
+          </div>
+        </div>
+      `
+    });
+  };
+
+  window._pdfGbSet = function (key, val) {
+    pdfState[key] = val;
+    window.openClassGradebookPDFModal();
+  };
+
+  window._pdfGbToggleAsg = function (asgId) {
+    const idx = pdfState.selectedAsgIds.indexOf(asgId);
+    if (idx >= 0) pdfState.selectedAsgIds.splice(idx, 1);
+    else pdfState.selectedAsgIds.push(asgId);
+    window.openClassGradebookPDFModal();
+  };
+
+  window._pdfGbSelectAsgs = function (mode) {
+    const ds = buildClassGradebookDataset();
+    if (mode === "all") {
+      pdfState.selectedAsgIds = ds.allClassAsgs.map(a => a.id);
+    } else if (mode === "none") {
+      pdfState.selectedAsgIds = [];
+    } else if (mode === "withSubs") {
+      const classSubs = (state.submissions || []).filter(s => s && canTeacherAccessSubmission(s) && (ds.isGroup || s.className === ds.classId));
+      pdfState.selectedAsgIds = ds.allClassAsgs
+        .filter(asg => classSubs.some(s => typeof window.submissionMatchesAssignment === "function" ? window.submissionMatchesAssignment(s, asg) : s.assignmentId === asg.id))
+        .map(a => a.id);
+    }
+    window.openClassGradebookPDFModal();
+  };
+
+  window._pdfGbRefreshData = async function () {
+    showToast("Đang đồng bộ bài nộp, đề giao và Sổ lớp mới nhất từ Firebase...", "info");
+    await Promise.all([
+      typeof fetchSubmissionsFromFirebase === "function" ? fetchSubmissionsFromFirebase(false) : Promise.resolve(),
+      typeof window.syncAssignmentsFromFirebase === "function" ? window.syncAssignmentsFromFirebase(false) : Promise.resolve(),
+      typeof window.syncClassRostersFromFirebase === "function" ? window.syncClassRostersFromFirebase(false) : Promise.resolve(),
+      typeof window.syncCustomClassesFromFirebase === "function" ? window.syncCustomClassesFromFirebase(false) : Promise.resolve()
+    ]);
+    showToast("✅ Đã cập nhật dữ liệu mới nhất!", "success");
+    window.openClassGradebookPDFModal();
+  };
+
+  window._pdfGbCopyMissingSummary = function () {
+    const ds = buildClassGradebookDataset();
+    if (ds.selectedAsgs.length === 0) {
+      showToast("Chưa chọn Đề GV giao nào để kiểm tra học sinh còn thiếu!", "warning");
+      return;
+    }
+    const missingList = ds.rows.filter(r => r.submittedAsgCount < ds.selectedAsgs.length);
+    if (missingList.length === 0) {
+      showToast(`🎉 Tuyệt vời! 100% học sinh ${ds.classTitle} đã nộp đủ ${ds.selectedAsgs.length} đề giao!`, "success");
+      return;
+    }
+    const lines = [
+      `📢 THÔNG BÁO HOÀN THÀNH BÀI TẬP VẬT LÝ 12 — ${ds.classTitle.toUpperCase()}`,
+      `🔴 Danh sách ${missingList.length} học sinh còn thiếu bài giao:`
+    ];
+    missingList.forEach((r, idx) => {
+      const missingNames = ds.selectedAsgs
+        .filter((_, i) => r.asgCells[i]?.score === null)
+        .map(a => a.title);
+      lines.push(`${idx + 1}. ${r.fullName} (thiếu ${missingNames.length} bài: ${missingNames.join("; ")})`);
+    });
+    navigator.clipboard?.writeText(lines.join("\n"))
+      .then(() => showToast(`📋 Đã copy danh sách ${missingList.length} HS còn thiếu bài giao!`, "success"))
+      .catch(() => showToast("Trình duyệt không cho phép copy tự động.", "warning"));
+  };
+
+  window.printClassGradebookPDF = function () {
+    const ds = buildClassGradebookDataset();
+    const sheet = document.getElementById("print-report-sheet");
+    if (!sheet) {
+      showToast("Không tìm thấy vùng in ấn #print-report-sheet!", "error");
+      return;
+    }
+
+    // Gắn quy tắc @page động (A4 Ngang hoặc Dọc) chỉ riêng cho lần in bảng điểm này
+    const oldStyle = document.getElementById("vl12-gradebook-page-style");
+    if (oldStyle) oldStyle.remove();
+    const dynStyle = document.createElement("style");
+    dynStyle.id = "vl12-gradebook-page-style";
+    dynStyle.textContent = pdfState.orientation === "landscape"
+      ? "@media print { @page { size: A4 landscape; margin: 8mm 9mm 9mm 9mm; } }"
+      : "@media print { @page { size: A4 portrait; margin: 9mm 10mm 10mm 10mm; } }";
+    document.head.appendChild(dynStyle);
+
+    sheet.innerHTML = renderGradebookPaperHtml(ds);
+    document.body.classList.add("printing-report", "printing-gradebook");
+
+    const cleanup = () => {
+      document.body.classList.remove("printing-report", "printing-gradebook");
+      sheet.innerHTML = "";
+      const st = document.getElementById("vl12-gradebook-page-style");
+      if (st) st.remove();
+    };
+    window.onafterprint = cleanup;
+    setTimeout(() => window.print(), 180);
+  };
+
+  // Tự động chèn nút "In / Xuất PDF Bảng điểm lớp" vào Giám sát GV & Sổ lớp chính khóa
+  function injectClassPDFButtons() {
+    if (state.role !== "teacher") return;
+
+    // 1. Nút nổi bật ngay trong khung Bộ lọc & Xuất của tab Giám sát & Phản hồi
+    if (state.teacherTab === "monitor") {
+      const m2ExpBtn = document.getElementById("btn-export-submissions-json-m2");
+      if (m2ExpBtn && !document.getElementById("btn-print-class-pdf-monitor")) {
+        const pdfBtn = document.createElement("button");
+        pdfBtn.id = "btn-print-class-pdf-monitor";
+        pdfBtn.type = "button";
+        pdfBtn.onclick = () => window.openClassGradebookPDFModal();
+        pdfBtn.className = "w-full py-2.5 px-3.5 rounded-xl bg-gradient-to-r from-indigo-700 to-[#004D40] hover:from-indigo-800 hover:to-[#003D33] text-white text-xs font-extrabold inline-flex items-center justify-center gap-2 shadow-sm transition";
+        pdfBtn.title = "Xem trước và in PDF bảng điểm theo lớp (đủ sĩ số, điểm cao nhất các đề giao & độ tin cậy TB)";
+        pdfBtn.innerHTML = `<i data-lucide="printer" class="w-4 h-4 text-amber-300 shrink-0"></i><span>In Bảng điểm PDF theo lớp</span>`;
+        m2ExpBtn.parentElement.insertBefore(pdfBtn, m2ExpBtn);
+        if (typeof refreshIcons === "function") refreshIcons();
+      }
+    }
+
+    // 2. Nút truy cập nhanh ngay trên thanh tiêu đề tab Lớp & Sổ lớp
+    if (state.teacherTab === "classes" && state.rosterUI?.subTab === "roster") {
+      const csvRosterBtn = document.querySelector('button[onclick^="window._exportClassRosterCSV("]');
+      if (csvRosterBtn && !document.getElementById("btn-print-class-pdf-roster")) {
+        const pdfBtn = document.createElement("button");
+        pdfBtn.id = "btn-print-class-pdf-roster";
+        pdfBtn.type = "button";
+        pdfBtn.onclick = () => window.openClassGradebookPDFModal(state.rosterUI?.selectedClass || null);
+        pdfBtn.className = "px-3.5 py-2 rounded-xl bg-white hover:bg-teal-50 text-[#004D40] text-xs font-extrabold inline-flex items-center gap-1.5 shadow transition";
+        pdfBtn.innerHTML = `<i data-lucide="printer" class="w-4 h-4 text-teal-700"></i><span>In Bảng điểm PDF lớp ${escapeHTML(state.rosterUI?.selectedClass || "")}</span>`;
+        csvRosterBtn.parentElement.insertBefore(pdfBtn, csvRosterBtn);
+        if (typeof refreshIcons === "function") refreshIcons();
+      }
+    }
+  }
+
+  const _origRenderAppPDF = window.renderApp;
+  if (typeof _origRenderAppPDF === "function") {
+    window.renderApp = function () {
+      const res = _origRenderAppPDF.apply(this, arguments);
+      injectClassPDFButtons();
+      return res;
+    };
+  }
+
+  const _origRenderMonitorDynPDF = window.renderMonitorDynamicSections;
+  if (typeof _origRenderMonitorDynPDF === "function") {
+    window.renderMonitorDynamicSections = function () {
+      const res = _origRenderMonitorDynPDF.apply(this, arguments);
+      injectClassPDFButtons();
+      return res;
+    };
+  }
+
+  if (document.readyState === "complete" || document.readyState === "interactive") {
+    setTimeout(injectClassPDFButtons, 120);
   }
 })();
 </script>
